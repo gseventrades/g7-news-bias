@@ -42,7 +42,7 @@ CRON_LEAD_MIN = 35                                       # GitHub wakes the job 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 # Tried in order: if Google retires a name, the next one is used.
 GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-flash-latest",
-                             "gemini-3.8-flash", "gemini-3.6-flash"] if m]
+                             "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"] if m]
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 NO_SEARCH = os.environ.get("NO_SEARCH") == "1"   # backtests: no web search (it would leak later news)
 
