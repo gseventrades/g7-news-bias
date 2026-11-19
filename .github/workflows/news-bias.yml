@@ -1,0 +1,72 @@
+name: G7 News Bias
+
+on:
+  schedule:
+    # Morning post at 6:00am Pacific on weekdays (never later than 6:20).
+    # GitHub wakes it at 5:25 (two times because of daylight saving; the script
+    # runs the right one), it gathers the news at 5:45 and posts at 6:00.
+    - cron: "25 12 * * 1-5"   # summer (PDT)
+    - cron: "25 13 * * 1-5"   # winter (PST)
+    # Scorecard after the 4pm ET close (scores the day; posts the weekly card on Fridays)
+    - cron: "30 21 * * 1-5"
+  workflow_dispatch:            # "Run workflow" button
+    inputs:
+      mode:
+        description: "morning = post the bias now, score = score today + scorecard, backtest = replay past mornings"
+        default: morning
+        type: choice
+        options: [morning, score, backtest]
+      bt_start:
+        description: "backtest only: first day (YYYY-MM-DD)"
+        default: "2026-07-01"
+      bt_end:
+        description: "backtest only: last day (blank = latest in the data file)"
+        default: ""
+
+permissions:
+  contents: write               # lets the bot save its calls to scorecard.csv
+
+concurrency:
+  group: g7-news-bias
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150         # backtests take ~30-60 min; normal runs finish in minutes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run G7 News Bias
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event.schedule == '30 21 * * 1-5' && 'score' || inputs.mode || 'morning' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          BT_START: ${{ inputs.bt_start }}
+          BT_END: ${{ inputs.bt_end }}
+        run: |
+          if [ "$MODE" = "backtest" ]; then
+            [ -z "$BT_END" ] && unset BT_END
+            python backtest.py
+          else
+            python bias_bot.py
+          fi
+      - name: Save scorecard / backtest results
+        if: always()
+        run: |
+          [ -f scorecard.csv ] && git add scorecard.csv
+          git add backtest/
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "g7-news-bias"
+            git config user.email "g7-news-bias@users.noreply.github.com"
+            git commit -m "update scorecard / backtest results"
+            git push
+          fi
