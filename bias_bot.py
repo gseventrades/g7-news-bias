@@ -89,6 +89,8 @@ def log(*a):
 
 
 def get(url, timeout=20, headers=None, tries=2):
+    if ai_seconds_left() < 60:   # data gathering must never push the post past 6:20
+        raise RuntimeError("out of time before the 6:20 cutoff")
     for i in range(tries):
         try:
             req = urllib.request.Request(url, headers=headers or UA)
@@ -574,9 +576,10 @@ def day_type(markets, calendar, levels):
         why.append(f"last 5 days avg {rng:.1f}%")
     else:
         vix = (markets.get("VIX") or {}).get("last")
-        rng = 1.25 * (1.3 if vix and vix > 20 else (0.9 if vix and vix < 16 else 1.0))
-        if vix:
-            why.append(f"VIX {vix:.1f}")
+        if not vix:
+            return ""   # no data to judge the day's size, so don't guess
+        rng = 1.25 * (1.3 if vix > 20 else (0.9 if vix < 16 else 1.0))
+        why.append(f"VIX {vix:.1f}")
     big = [r["title"] for r in (calendar or []) if r["impact"] == "High" and re.search(BIG_EVENT, r["title"], re.I)]
     if big:
         rng *= 1.1
@@ -665,7 +668,10 @@ def ask_claude(payload, use_search=True):
                  "content-type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        left = ai_seconds_left()
+        if left < 15:
+            raise RuntimeError("out of time before the 6:20 cutoff")
+        with urllib.request.urlopen(req, timeout=min(180, max(15, left))) as r:
             res = json.loads(r.read())
     except urllib.error.HTTPError as e:
         err = e.read().decode(errors="ignore")
@@ -679,7 +685,21 @@ def ask_claude(payload, use_search=True):
     return text[i:].strip() if i >= 0 else text.strip()
 
 
+_DEADLINE = None   # set by main(): the AI must give up in time for a 6:20 post
+
+
+def ai_seconds_left():
+    """Seconds the AI may still use (keeps 2 minutes to post the backup by 6:20)."""
+    if _DEADLINE is None:
+        return 10 ** 6
+    return (_DEADLINE - dt.datetime.now(_DEADLINE.tzinfo)).total_seconds() - 120
+
+
 def post_json(url, body, headers, timeout=180):
+    left = ai_seconds_left()
+    if left < 15:
+        raise RuntimeError("out of time before the 6:20 cutoff")
+    timeout = min(timeout, max(15, left))
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"content-type": "application/json", **headers})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -724,7 +744,7 @@ def ask_gemini(payload, use_search=True):
                     _SEARCH_REFUSED = True
                     continue
                 if e.code in (429, 500, 503):
-                    if attempt < 2:
+                    if attempt < 2 and ai_seconds_left() > 15 * (attempt + 1) + 30:
                         log(f"Gemini {model} busy ({e.code}), retrying in {15 * (attempt + 1)}s.")
                         time.sleep(15 * (attempt + 1))
                         continue
@@ -1011,6 +1031,8 @@ def main():
     if not plan:
         return
     post_at, deadline = plan
+    global _DEADLINE
+    _DEADLINE = deadline
     sleep_until(post_at - dt.timedelta(minutes=WORK_LEAD_MIN))
     now_pt = dt.datetime.now(POST_TZ)
     today_et = dt.datetime.now(ET_TZ).date()
@@ -1062,6 +1084,9 @@ def main():
         log("AI failed:", e)
         note = ("BIAS: NEUTRAL\nCONFIDENCE: Low\n**Bias unavailable today**\n"
                 "• The news check failed this morning. Numbers, levels and events below are still live.")
+        if dt.datetime.now(POST_TZ) > deadline:
+            log(f"Past {LATEST_POST}, not posting.")
+            raise
         sleep_until(post_at)
         post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
         raise
