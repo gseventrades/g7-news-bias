@@ -1,0 +1,77 @@
+G7 NEWS BIAS: ONE-TIME SETUP (about 20 minutes)
+
+Posts an NQ morning briefing to your Discord at 6:00am Pacific every weekday
+(never later than 6:20; if GitHub is ever badly delayed it skips that day),
+scores itself after the close, and posts a scorecard every Friday.
+It runs on GitHub, so your computer can be off.
+
+COST: free with Gemini. Recommended: add Claude as the brain (a few dollars to
+~$10 a month, plus a few dollars once for a backtest).
+
+1) DISCORD WEBHOOK (where it posts)
+   - Server Settings > Integrations > Webhooks > New Webhook
+   - Pick your channel, name it "G7 News Bias", click "Copy Webhook URL"
+   - Keep that link private. Anyone with it can post in that channel.
+
+2) CLAUDE KEY (recommended, paid: the sharpest brain)
+   - console.anthropic.com > sign up > Billing: add $10-20 of credit
+   - API Keys > Create Key > copy it (starts with sk-ant-)
+   - Check current prices on that site before adding credit.
+
+3) GEMINI KEY (free: backup brain, and the main one if you skip Claude)
+   - aistudio.google.com > sign in with Google > Get API key > Create API key
+
+4) GROQ KEY (free, optional: last-resort backup brain)
+   - console.groq.com > sign in > API Keys > Create API Key
+
+5) FINNHUB KEY (free: live news, earnings + IPO calendars)
+   - finnhub.io > Get free API key > sign up > copy the key
+
+6) ALPHA VANTAGE KEY (free: news with bullish/bearish scores)
+   - alphavantage.co/support/#api-key > fill in the form > copy the key
+
+7) GITHUB (runs it)
+   - Sign up at github.com
+   - "+" (top right) > New repository > name: g7-news-bias > Private > Create
+   - "uploading an existing file" > drag in bias_bot.py AND backtest.py > Commit
+   - Add file > Create new file, named exactly:  .github/workflows/news-bias.yml
+       paste in everything from news-bias.yml > Commit changes
+   - Add file > Create new file, named exactly:  backtest/nq_days.csv
+       paste in everything from nq_days.csv > Commit changes
+
+8) ADD YOUR KEYS TO GITHUB
+   - Repo Settings > Secrets and variables > Actions > New repository secret
+       DISCORD_WEBHOOK_URL    (webhook link)
+       ANTHROPIC_API_KEY      (Claude key, recommended)
+       GEMINI_API_KEY         (Gemini key)
+       GROQ_API_KEY           (Groq key, optional)
+       FINNHUB_API_KEY        (Finnhub key)
+       ALPHAVANTAGE_API_KEY   (Alpha Vantage key)
+   - Names must match exactly. Never paste keys anywhere else.
+   - The bot uses Claude first, then Gemini, then Groq.
+
+9) TEST IT
+   - Actions tab > G7 News Bias > Run workflow > mode: morning > Run
+   - About a minute later the briefing shows up in Discord
+   - Click the run to see its log: a "failed" line means one source was down
+     (the bot still posts using the others). The log says which brain wrote it.
+
+10) RUN THE BACKTEST (once, then again after any change to the bot's instructions)
+   - Actions > G7 News Bias > Run workflow > mode: backtest > Run
+   - Takes about 30-60 minutes. It replays July 1 - Nov 18 through the exact bot,
+     using only the news published before each open (no web search, no hindsight),
+     then posts the score to Discord and saves every call in backtest/.
+   - It reports a TUNE period (Jul-Sep) and a TEST period (Oct-Nov). Only trust
+     a change if the TEST line improves.
+   - Use Claude for the backtest: Claude's knowledge stops in mid-2026, so it
+     can't "remember" how July-November went.
+
+WHAT IT POSTS EVERY MORNING
+   - 🎯 Today's calls: 2-3 level calls with their 2026 hit rates (e.g. "Breaks the
+     overnight low: 77%"). Tested together: 192/240 right (80%) Jul-Nov 2026,
+     every month 77-85%. Graded automatically after the close.
+   - News lean: BULLISH / BEARISH only at Medium+ confidence, otherwise NO CALL
+     (replayed: Medium+ 19/31 = 61%, not proven yet)
+   - Wild / normal / quiet day + expected range, key levels, measured odds
+   - Top stories, earnings & IPOs, game plan, today's events with times
+   Fridays: scorecard (level calls + news lean). Holidays: "market closed" note.

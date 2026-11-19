@@ -1,0 +1,1050 @@
+"""G7 News Bias: posts a pre-market NQ bias to Discord every weekday morning.
+
+Pulls overnight prices, today's US economic calendar and the latest market
+headlines, asks Claude to weigh them, and posts the result to a Discord webhook.
+
+Environment variables:
+  DISCORD_WEBHOOK_URL  (required) Discord channel webhook
+  GEMINI_API_KEY       (free) Google Gemini key: the main brain, with Google Search
+  GROQ_API_KEY         (free, optional) backup brain if Gemini is down
+  ANTHROPIC_API_KEY    (optional, paid) Claude: used first if you add it
+  GEMINI_MODEL         (optional) default: gemini-flash-latest
+  GROQ_MODEL           (optional) default: openai/gpt-oss-120b
+  FINNHUB_API_KEY      (recommended, free) news, earnings + IPO calendars
+  ALPHAVANTAGE_API_KEY (recommended, free) news with sentiment scores
+  MODE                 morning (default) or score (end-of-day scorecard)
+  CLAUDE_MODEL         (optional) default: claude-sonnet-5-5
+  POST_TIME            (optional) local post time, default 06:00
+  POST_TZ              (optional) default America/Los_Angeles
+  FORCE=1              post right now (manual runs / testing)
+  DRY_RUN=1            print the message instead of posting it
+"""
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
+
+UA = {"User-Agent": "Mozilla/5.0 (G7NewsBias/1.0)"}
+ET_TZ = ZoneInfo("America/New_York")
+POST_TZ = ZoneInfo(os.environ.get("POST_TZ", "America/Los_Angeles"))
+POST_TIME = os.environ.get("POST_TIME", "06:00")
+LATEST_POST = os.environ.get("LATEST_POST", "06:20")   # never post after this
+WORK_LEAD_MIN = 15                                       # start gathering 15 min before the post time
+CRON_LEAD_MIN = 35                                       # GitHub wakes the job 35 min before the post time
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Tried in order: if Google retires a name, the next one is used.
+GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-flash-latest",
+                             "gemini-3.8-flash", "gemini-3.6-flash"] if m]
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+NO_SEARCH = os.environ.get("NO_SEARCH") == "1"   # backtests: no web search (it would leak later news)
+
+MARKETS = [  # (symbol, label, kind)
+    ("NQ=F", "NQ", "pct"),
+    ("ES=F", "ES", "pct"),
+    ("^VIX", "VIX", "lvl"),
+    ("^TNX", "10Y yield", "yield"),
+    ("DX-Y.NYB", "Dollar (DXY)", "pct"),
+    ("CL=F", "Oil", "pct"),
+    ("GC=F", "Gold", "pct"),
+]
+MEGACAPS = ["NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AVGO", "TSLA"]
+CNBC = "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id="
+GNEWS = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
+FEEDS = [  # (topic, url)
+    ("markets", CNBC + "100003114"),          # top news
+    ("markets", CNBC + "20910258"),           # economy
+    ("markets", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
+    ("markets", "https://feeds.content.dowjones.io/public/rss/mw_marketpulse"),
+    ("markets", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EIXIC,NVDA,AAPL,MSFT,AMZN,META,GOOGL,AVGO,TSLA&region=US&lang=en-US"),
+    ("earnings", CNBC + "15839135"),
+    ("tech", CNBC + "19854910"),
+    ("politics", CNBC + "10000113"),
+    ("world", CNBC + "100727362"),
+    ("politics", GNEWS + "stock+market+tariffs+OR+White+House+OR+Congress+OR+Trump+when:1d"),
+    ("world", GNEWS + "markets+war+OR+China+OR+Russia+OR+Middle+East+OR+sanctions+when:1d"),
+    ("fed", GNEWS + "Federal+Reserve+OR+Powell+OR+rate+cut+when:1d"),
+    ("earnings", GNEWS + "earnings+stock+premarket+when:1d"),
+    ("ipo", GNEWS + "IPO+debut+OR+prices+IPO+when:2d"),
+]
+NASDAQ_HDR = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+              "Accept": "application/json, text/plain, */*", "Origin": "https://www.nasdaq.com",
+              "Referer": "https://www.nasdaq.com/"}
+CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+FINNHUB = os.environ.get("FINNHUB_API_KEY", "")
+ALPHAV = os.environ.get("ALPHAVANTAGE_API_KEY", "")
+SCORE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scorecard.csv")
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def get(url, timeout=20, headers=None, tries=2):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=headers or UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(3)
+
+
+# ── timing ──────────────────────────────────────────────────────────────────
+# US stock market full-day holidays (NYSE/Nasdaq). Update once a year.
+MARKET_HOLIDAYS = {
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+    "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+    "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+}
+
+
+def is_holiday(day, calendar=None):
+    # Only the official stock-market list: the economic calendar also flags bank
+    # holidays like Veterans Day, when stocks still trade.
+    return str(day) in MARKET_HOLIDAYS
+
+
+def _at(now, hhmm):
+    hh, mm = map(int, hhmm.split(":"))
+    return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def plan_run():
+    """Returns (post_at, deadline) for today's run, or None to skip.
+    GitHub runs two schedules (one per daylight-saving season); only the one
+    that lands CRON_LEAD_MIN before the post time continues."""
+    now = dt.datetime.now(POST_TZ)
+    if os.environ.get("FORCE") == "1":
+        return now, now + dt.timedelta(minutes=20)
+    if now.weekday() >= 5:
+        log("Weekend, nothing to post.")
+        return None
+    post_at, deadline = _at(now, POST_TIME), _at(now, LATEST_POST)
+    sched = os.environ.get("SCHEDULE", "")  # e.g. "25 13 * * 1-5"
+    if sched:
+        s_min, s_hr = map(int, sched.split()[:2])
+        expected = post_at.astimezone(dt.timezone.utc) - dt.timedelta(minutes=CRON_LEAD_MIN)
+        if (s_hr, s_min) != (expected.hour, expected.minute):
+            log(f"Schedule {sched} is the other season's run, skipping.")
+            return None
+    if now > deadline:
+        log(f"GitHub started the job too late ({now:%H:%M}), past {LATEST_POST}. Skipping.")
+        return None
+    if (post_at - now) > dt.timedelta(hours=2):
+        log("Too early, skipping.")
+        return None
+    return post_at, deadline
+
+
+def sleep_until(t):
+    wait = (t - dt.datetime.now(t.tzinfo)).total_seconds()
+    if wait > 0:
+        log(f"Waiting {wait / 60:.1f} min until {t:%H:%M}.")
+        time.sleep(wait)
+
+
+# ── data ────────────────────────────────────────────────────────────────────
+def quote(symbol):
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+           "?interval=5m&range=1d&includePrePost=true")
+    d = json.loads(get(url))["chart"]["result"][0]
+    meta = d["meta"]
+    closes = [c for c in d["indicators"]["quote"][0]["close"] if c is not None]
+    last = closes[-1] if closes else meta.get("regularMarketPrice")
+    prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+    return last, prev
+
+
+def fetch_markets():
+    out, lines = {}, []
+    for sym, label, kind in MARKETS:
+        try:
+            last, prev = quote(sym)
+            chg = (last - prev) / prev * 100
+            out[label] = {"last": round(last, 2), "prev": round(prev, 2), "chg_pct": round(chg, 2)}
+            if kind == "yield":
+                lines.append(f"{label} {last:.2f}% ({(last - prev) * 100:+.0f}bp)")
+            elif kind == "lvl":
+                lines.append(f"{label} {last:.1f} ({chg:+.1f}%)")
+            else:
+                lines.append(f"{label} {chg:+.2f}%")
+        except Exception as e:
+            log("quote failed", sym, e)
+    movers = {}
+    for sym in MEGACAPS:
+        try:
+            last, prev = quote(sym)
+            movers[sym] = round((last - prev) / prev * 100, 2)
+        except Exception as e:
+            log("quote failed", sym, e)
+    return out, movers, " · ".join(lines[:4])
+
+
+def nq_levels():
+    try:
+        return _nq_levels()
+    except Exception as e:
+        log("levels failed", e)
+        return {}
+
+
+def _nq_levels():
+    """Yesterday's RTH high/low/close, the overnight high/low and the average
+    RTH range of the last 5 sessions (the best range predictor in the backtest)."""
+    try:
+        d = json.loads(get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
+                           "?interval=30m&range=10d&includePrePost=true"))["chart"]["result"][0]
+    except Exception as e:
+        log("levels failed", e)
+        return {}
+    q = d["indicators"]["quote"][0]
+    days, today = {}, dt.datetime.now(ET_TZ).date()
+    on_hi = on_lo = None
+    on_start = dt.datetime.combine(today - dt.timedelta(days=1), dt.time(18, 0), ET_TZ)
+    if today.weekday() == 0:
+        on_start = dt.datetime.combine(today - dt.timedelta(days=3), dt.time(18, 0), ET_TZ)
+    for t, h, l, c in zip(d["timestamp"], q["high"], q["low"], q["close"]):
+        if None in (h, l, c):
+            continue
+        ts = dt.datetime.fromtimestamp(t, ET_TZ)
+        if dt.time(9, 30) <= ts.time() < dt.time(16, 0) and ts.date() < today:
+            r = days.setdefault(ts.date(), {"hi": h, "lo": l, "cl": c})
+            r["hi"], r["lo"], r["cl"] = max(r["hi"], h), min(r["lo"], l), c
+        if ts >= on_start:
+            on_hi = h if on_hi is None else max(on_hi, h)
+            on_lo = l if on_lo is None else min(on_lo, l)
+    keys = sorted(days)
+    if not keys:
+        return {}
+    y = days[keys[-1]]
+    last5 = [(days[k]["hi"] - days[k]["lo"]) / days[k]["cl"] * 100 for k in keys[-5:]]
+    return {"pdh": y["hi"], "pdl": y["lo"], "pdc": y["cl"], "onh": on_hi, "onl": on_lo,
+            "avg5_range_pct": round(sum(last5) / len(last5), 2), "sessions_used": len(last5)}
+
+
+def fetch_calendar(today_et):
+    try:
+        events = json.loads(get(CALENDAR_URL))
+    except Exception as e:
+        log("calendar failed", e)
+        return None
+    rows = []
+    for ev in events:
+        if ev.get("country") != "USD" or ev.get("impact") not in ("High", "Medium", "Holiday"):
+            continue
+        try:
+            t = dt.datetime.fromisoformat(ev["date"])
+        except Exception:
+            continue
+        if t.astimezone(ET_TZ).date() != today_et:
+            continue
+        rows.append({
+            "time": t,
+            "title": ev.get("title", ""),
+            "impact": ev.get("impact", ""),
+            "forecast": ev.get("forecast", ""),
+            "previous": ev.get("previous", ""),
+        })
+    rows.sort(key=lambda r: r["time"])
+    return rows
+
+
+def fetch_headlines(hours=20, per_topic=12):
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+    seen, items = set(), []
+    for topic, url in FEEDS:
+        try:
+            root = ET.fromstring(get(url))
+        except Exception as e:
+            log("feed failed", url, e)
+            continue
+        for it in root.iter("item"):
+            title = (it.findtext("title") or "").strip()
+            key = re.sub(r"\W+", "", title.lower())[:60]
+            if not title or key in seen:
+                continue
+            pub = it.findtext("pubDate")
+            try:
+                when = parsedate_to_datetime(pub) if pub else None
+            except Exception:
+                when = None
+            if when and when.tzinfo and when < cutoff:
+                continue
+            seen.add(key)
+            desc = re.sub(r"<[^>]+>", "", it.findtext("description") or "").strip()
+            if "news.google.com" in url:
+                desc = ""  # Google News descriptions just repeat the title
+            items.append({"topic": topic, "title": title, "summary": desc[:200],
+                          "when": when.isoformat() if when else ""})
+    items.sort(key=lambda x: x["when"], reverse=True)
+    out, count = [], {}
+    for h in items:  # keep a balanced mix of topics
+        if count.get(h["topic"], 0) < per_topic:
+            out.append(h)
+            count[h["topic"]] = count.get(h["topic"], 0) + 1
+    return out
+
+
+def _cap(v):
+    try:
+        return float(re.sub(r"[^0-9.]", "", v or "") or 0)
+    except ValueError:
+        return 0.0
+
+
+def fetch_earnings(today_et, min_cap=20e9):
+    """Big companies reporting after yesterday's close or before today's open,
+    plus big ones reporting after today's close."""
+    prev = today_et - dt.timedelta(days=3 if today_et.weekday() == 0 else 1)
+    out = {"reported_last_night": [], "before_open_today": [], "after_close_today": []}
+    for day in (prev, today_et):
+        try:
+            d = json.loads(get(f"https://api.nasdaq.com/api/calendar/earnings?date={day}",
+                               headers=NASDAQ_HDR))
+            rows = (d.get("data") or {}).get("rows") or []
+        except Exception as e:
+            log("earnings failed", day, e)
+            return None
+        for r in rows:
+            if _cap(r.get("marketCap")) < min_cap:
+                continue
+            item = f"{r.get('symbol')} ({r.get('name', '')[:30]}, cap {r.get('marketCap')})"
+            t = r.get("time", "")
+            if day == prev and "after" in t:
+                out["reported_last_night"].append(item)
+            elif day == today_et and "pre" in t:
+                out["before_open_today"].append(item)
+            elif day == today_et and "after" in t:
+                out["after_close_today"].append(item)
+    return out
+
+
+def fetch_ipos(today_et):
+    try:
+        d = json.loads(get(f"https://api.nasdaq.com/api/ipo/calendar?date={today_et:%Y-%m}",
+                           headers=NASDAQ_HDR))["data"]
+    except Exception as e:
+        log("ipo failed", e)
+        return None
+    out = []
+    window = {today_et - dt.timedelta(days=i) for i in range(0, 4)} | {today_et + dt.timedelta(days=i) for i in range(1, 3)}
+    def keep(rows, date_key, status):
+        for r in rows or []:
+            try:
+                day = dt.datetime.strptime(r.get(date_key, ""), "%m/%d/%Y").date()
+            except ValueError:
+                continue
+            if day in window:
+                out.append(f"{status} {day:%b %-d}: {r.get('proposedTickerSymbol')} "
+                           f"{r.get('companyName', '')[:35]} ({r.get('dollarValueOfSharesOffered', '')})")
+    keep(((d.get("priced") or {}).get("rows")), "pricedDate", "priced")
+    keep(((d.get("upcoming") or {}).get("upcomingTable") or {}).get("rows"), "expectedPriceDate", "expected")
+    return out[:10]
+
+
+# ── free news APIs (official, built for bots) ───────────────────────────────
+def fh(path, **params):
+    params["token"] = FINNHUB
+    return json.loads(get("https://finnhub.io/api/v1/" + path + "?" + urllib.parse.urlencode(params)))
+
+
+def finnhub_news(hours=20):
+    if not FINNHUB:
+        return []
+    cutoff = time.time() - hours * 3600
+    out = []
+    for cat in ("general", "merger"):
+        try:
+            for n in fh("news", category=cat):
+                if n.get("datetime", 0) >= cutoff and n.get("headline"):
+                    out.append({"topic": "markets" if cat == "general" else "deals",
+                                "title": n["headline"].strip(), "summary": (n.get("summary") or "")[:200],
+                                "when": dt.datetime.fromtimestamp(n["datetime"], dt.timezone.utc).isoformat(),
+                                "src": n.get("source", "")})
+        except Exception as e:
+            log("finnhub news failed", cat, e)
+    return out
+
+
+AV_TOPICS = {"financial_markets": "markets", "economy_monetary": "fed",
+             "economy_macro": "economy", "technology": "tech", "earnings": "earnings"}
+
+
+def alphavantage_news(hours=20):
+    if not ALPHAV:
+        return []
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y%m%dT%H%M")
+    out = []
+    for topic, label in AV_TOPICS.items():
+        try:
+            d = json.loads(get("https://www.alphavantage.co/query?" + urllib.parse.urlencode(
+                {"function": "NEWS_SENTIMENT", "topics": topic, "time_from": since,
+                 "sort": "RELEVANCE", "limit": 50, "apikey": ALPHAV})))
+            for n in (d.get("feed") or [])[:15]:
+                when = dt.datetime.strptime(n["time_published"], "%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc)
+                out.append({"topic": label, "title": n["title"].strip(), "summary": (n.get("summary") or "")[:200],
+                            "when": when.isoformat(), "src": n.get("source", ""),
+                            "sentiment": n.get("overall_sentiment_label", "")})
+            if "Information" in d or "Note" in d:
+                log("alphavantage limit:", d.get("Information") or d.get("Note"))
+        except Exception as e:
+            log("alphavantage failed", topic, e)
+    return out
+
+
+def finnhub_earnings(today_et, min_rev=3e9):
+    """Big reporters (quarterly revenue estimate >= $3B) around today's session."""
+    if not FINNHUB:
+        return None
+    prev = today_et - dt.timedelta(days=3 if today_et.weekday() == 0 else 1)
+    try:
+        rows = fh("calendar/earnings", **{"from": str(prev), "to": str(today_et)}).get("earningsCalendar") or []
+    except Exception as e:
+        log("finnhub earnings failed", e)
+        return None
+    out = {"reported_last_night": [], "before_open_today": [], "after_close_today": []}
+    for r in rows:
+        if (r.get("revenueEstimate") or 0) < min_rev:
+            continue
+        item = f"{r.get('symbol')} (rev est ${r['revenueEstimate'] / 1e9:.1f}B)"
+        day, hour = r.get("date"), r.get("hour")
+        if day == str(prev) and hour == "amc":
+            out["reported_last_night"].append(item)
+        elif day == str(today_et) and hour == "bmo":
+            out["before_open_today"].append(item)
+        elif day == str(today_et) and hour == "amc":
+            out["after_close_today"].append(item)
+    return out
+
+
+def finnhub_ipos(today_et):
+    if not FINNHUB:
+        return None
+    try:
+        rows = fh("calendar/ipo", **{"from": str(today_et - dt.timedelta(days=3)),
+                                       "to": str(today_et + dt.timedelta(days=2))}).get("ipoCalendar") or []
+    except Exception as e:
+        log("finnhub ipo failed", e)
+        return None
+    rows.sort(key=lambda r: -(r.get("totalSharesValue") or 0))
+    return [f"{r.get('status')} {r.get('date')}: {r.get('symbol')} {r.get('name', '')[:35]} "
+            f"(${(r.get('totalSharesValue') or 0) / 1e6:.0f}M)" for r in rows[:8]]
+
+
+def merge_news(*lists, per_topic=12):
+    seen, items = set(), []
+    for lst in lists:
+        for h in lst:
+            key = re.sub(r"\W+", "", h["title"].lower())[:60]
+            if key and key not in seen:
+                seen.add(key)
+                items.append(h)
+    items.sort(key=lambda x: x.get("when", ""), reverse=True)
+    out, count = [], {}
+    for h in items:
+        if count.get(h["topic"], 0) < per_topic:
+            out.append(h)
+            count[h["topic"]] = count.get(h["topic"], 0) + 1
+    return out
+
+
+# ── odds from history ───────────────────────────────────────────────────────
+# Measured on 221 NQ sessions (Jan 5 - Nov 18, 2026) from the price at 9:00am ET
+# (6:00am PT). Each one held up in both halves of the year (Jan-Jun vs Jul-Nov).
+GAP_FILL = [(0.25, 81), (0.5, 78), (1.0, 38), (1.5, 20), (999, 10)]   # |gap| % -> fill %
+ON_BREAK = {"top": (74, 32), "middle": (62, 67), "bottom": (32, 77)}   # (ON-High %, ON-Low %)
+
+
+def odds(levels, price):
+    """Probabilities for today's session from where NQ sits at post time."""
+    if not levels or not price:
+        return {}
+    out = {}
+    pc, onh, onl = levels.get("pdc"), levels.get("onh"), levels.get("onl")
+    ph, pl = levels.get("pdh"), levels.get("pdl")
+    if pc:
+        gap = (price - pc) / pc * 100
+        out["gap_pct"] = round(gap, 2)
+        out["gap_fill_pct"] = next(p for lim, p in GAP_FILL if abs(gap) < lim)
+    if onh and onl and onh > onl:
+        pos = (price - onl) / (onh - onl)
+        if 0 <= pos <= 1:   # the stats only cover prices inside the overnight range
+            zone = "top" if pos > 0.67 else ("bottom" if pos < 0.33 else "middle")
+            out["on_zone"] = zone
+            out["on_high_break_pct"], out["on_low_break_pct"] = ON_BREAK[zone]
+    if ph and pl:
+        if price > ph:
+            out["vs_yesterday"] = "above Y-High: closed above it 76% of the time"
+        elif price < pl:
+            out["vs_yesterday"] = "below Y-Low: closed below it 70% of the time"
+        else:
+            out["vs_yesterday"] = "inside yesterday's range: broke Y-High 53%, Y-Low 40% of the time"
+    return out
+
+
+def odds_line(o):
+    if not o:
+        return ""
+    bits = []
+    if "gap_fill_pct" in o:
+        bits.append(f"Gap fill {o['gap_fill_pct']}% (gap {o['gap_pct']:+.2f}%)")
+    if "on_high_break_pct" in o:
+        bits.append(f"Break ON-High {o['on_high_break_pct']}% · ON-Low {o['on_low_break_pct']}%")
+    if "vs_yesterday" in o:
+        v = o["vs_yesterday"]
+        bits.append(v[0].upper() + v[1:])
+    return "**Odds today** (221-day history): " + " · ".join(bits)
+
+
+# ── high-probability level calls ────────────────────────────────────────────
+# Each rule held 70%+ in BOTH halves of 2026 (Jan-Jun and Jul-Nov, 221 sessions).
+# Graded on the regular session (9:30am-4:00pm ET) high, low and close.
+def level_calls(levels, price):
+    if not levels or not price:
+        return []
+    pc, ph, pl = levels.get("pdc"), levels.get("pdh"), levels.get("pdl")
+    onh, onl = levels.get("onh"), levels.get("onl")
+    f = lambda v: f"{v:,.2f}"
+    calls = []
+    if pc:
+        gap = abs(price - pc) / pc * 100
+        if gap < 0.5:
+            calls.append({"kind": "touch", "level": pc, "pct": 80,
+                          "text": f"Comes back to yesterday's close {f(pc)}"})
+        elif gap >= 1:
+            calls.append({"kind": "no_touch", "level": pc, "pct": 84,
+                          "text": f"Does NOT come back to yesterday's close {f(pc)}"})
+    if onh and onl and onh > onl:
+        pos = (price - onl) / (onh - onl)
+        if 0.67 < pos <= 1:
+            calls.append({"kind": "above", "level": onh, "pct": 74,
+                          "text": f"Breaks the overnight high {f(onh)}"})
+        elif 0 <= pos < 0.33:
+            calls.append({"kind": "below", "level": onl, "pct": 77,
+                          "text": f"Breaks the overnight low {f(onl)}"})
+    if ph and pl:
+        if price > ph:
+            calls.append({"kind": "close_above", "level": ph, "pct": 76,
+                          "text": f"Closes above yesterday's high {f(ph)}"})
+        elif price < pl:
+            calls.append({"kind": "close_below", "level": pl, "pct": 70,
+                          "text": f"Closes below yesterday's low {f(pl)}"})
+        else:
+            calls.append({"kind": "not_both", "level": ph, "level2": pl, "pct": 93,
+                          "text": f"Won't break BOTH yesterday's high {f(ph)} and low {f(pl)}"})
+    return calls
+
+
+def grade_call(c, op, hi, lo, cl):
+    k, L = c["kind"], c["level"]
+    return {"touch": lo <= L <= hi, "no_touch": not (lo <= L <= hi), "above": hi > L, "below": lo < L,
+            "close_above": cl > L, "close_below": cl < L,
+            "not_both": not (hi > L and lo < c.get("level2", L))}[k]
+
+
+def calls_section(calls):
+    if not calls:
+        return ""
+    return "🎯 **Today's calls** (hit rate in 2026):\n" + "\n".join(f"• {c['text']}: **{c['pct']}%**" for c in calls)
+
+
+# ── day type ────────────────────────────────────────────────────────────────
+# Backtest (222 days): the last 5 sessions' average range predicted today's range
+# best (days after the calmest third averaged 1.15%, the busiest third 1.82%).
+# The VIX was weaker, so it is only a fallback.
+BIG_EVENT = r"CPI|Non-Farm|NFP|FOMC|Federal Funds|PCE|PPI|Retail Sales|GDP|Powell|Chair"
+
+
+def day_type(markets, calendar, levels):
+    why = []
+    rng = levels.get("avg5_range_pct")
+    if rng:
+        why.append(f"last 5 days avg {rng:.1f}%")
+    else:
+        vix = (markets.get("VIX") or {}).get("last")
+        rng = 1.25 * (1.3 if vix and vix > 20 else (0.9 if vix and vix < 16 else 1.0))
+        if vix:
+            why.append(f"VIX {vix:.1f}")
+    big = [r["title"] for r in (calendar or []) if r["impact"] == "High" and re.search(BIG_EVENT, r["title"], re.I)]
+    if big:
+        rng *= 1.1
+        why.append(big[0])
+    rng = round(rng, 1)
+    px = (markets.get("NQ") or {}).get("last") or levels.get("pdc")
+    pts = f" (~{rng / 100 * px:,.0f} pts)" if px else ""
+    label = "🌪️ Wild day likely" if rng >= 1.6 else ("😴 Quieter day likely" if rng <= 1.25 else "Normal day")
+    return f"**{label}**: expected range ~{rng:.1f}%{pts}" + (f"  ·  {', '.join(why)}" if why else "")
+
+
+def levels_line(lv):
+    f = lambda v: f"{v:,.2f}" if v else "?"
+    if not lv:
+        return ""
+    return (f"Levels: Y-High {f(lv.get('pdh'))} · Y-Low {f(lv.get('pdl'))} · Y-Close {f(lv.get('pdc'))}"
+            f" · ON-High {f(lv.get('onh'))} · ON-Low {f(lv.get('onl'))}")
+
+
+# ── Claude ──────────────────────────────────────────────────────────────────
+PROMPT = """You are a pre-market analyst writing a short morning note for two NQ (Nasdaq-100 futures) day traders.
+Today is {date}. The note posts at {post_time} Pacific, before the 9:30am ET open.
+
+Weigh the data below and decide today's directional bias for NQ (from the 9:30 ET open to the close): BULLISH, BEARISH or NEUTRAL.
+
+What a backtest of 219 trading days (Jan-Nov 2026) showed, use it:
+- The overnight NQ move, the VIX change and the 10Y yield change, alone or all together, predicted the open-to-close direction only ~50% of the time. Do NOT call a direction just because NQ is up or down overnight.
+- Overnight moves of 0.25%-0.5% reversed during the day 67% of the time (gap fade). Moves over 1% continued only 56% of the time.
+- So the edge has to come from the NEWS: a clear catalyst that has not been fully priced in yet (a megacap earnings shock, a policy surprise, a major event still ahead). With no such catalyst, say NEUTRAL or keep confidence Low. Use High only when the news gives a strong, clear reason.
+- 93 replayed mornings (Jul 7 - Nov 18, 2026) went 29/53 (55%) on called days: no proven edge overall. Medium-confidence calls went 19/31 (61%); Low-confidence calls went 10/22 (45%), worse than a coin flip, so a Low call is shown to the traders as "no call". Days where the news looked clear still often reversed after the open (war/peace headlines, AI sell-offs, single hot data prints). Treat the bias as a lean, not a forecast.
+- The measured odds below were accurate on those same days (e.g. said 38% gap fill -> happened 38%; said 77% ON-Low break -> 75%). They are the most reliable part of the note, so build the game plan around them.
+- One stock or one data print that already moved futures a lot = lower confidence or NEUTRAL. Several independent catalysts pointing the same way is the only case for Medium. Reserve High for truly exceptional, not-yet-priced news.
+- Being NEUTRAL is fine. A wrong call costs more than no call.
+
+How to weigh it:
+- Overnight NQ/ES move and where megacaps (NVDA, AAPL, MSFT, AMZN, META, GOOGL, AVGO, TSLA) trade pre-market. Big megacap earnings or news matter most for NQ.
+- Rates: 10Y yield rising is a headwind for tech, falling is a tailwind. A strong dollar is a mild headwind.
+- VIX up sharply = risk-off; falling = risk-on.
+- Scheduled data (CPI, PPI, jobs, FOMC, Fed speakers): if a high-impact release is still ahead, lower your confidence and say to wait for it.
+- Earnings: big reports after last night's close or before today's open (especially megacaps/semis) can move all of NQ. Note big reports due after today's close too.
+- The news of the world right now: politics (White House, tariffs, trade deals, Congress, shutdowns, elections), geopolitics (wars, China, Russia, Middle East, sanctions), Fed speakers, AI/semis, big IPOs, scandals or drama around major companies or leaders. Decide which stories actually matter to markets today and which are noise.
+Be honest. If the signals conflict, say NEUTRAL. Never invent numbers or events that are not in the data{search_note}.
+
+Reply in EXACTLY this format, plain text with Discord markdown, max 1400 characters, no preamble:
+BIAS: <BULLISH|BEARISH|NEUTRAL>
+CONFIDENCE: <Low|Medium|High>
+**Top stories moving markets**
+<3 to 5 lines, most important first, each like: 🟢 <story in under 15 words>: <why it matters for NQ, a few words>  (🟢 helps NQ, 🔴 hurts NQ, ⚪ mixed or watch)>
+**Earnings & IPOs**
+• <who reported / reports today that matters and how they reacted, or "Nothing major">
+**Why the bias**
+• <reason 1, short>
+• <reason 2, short>
+**What would flip it**
+• <one line>
+**Game plan**
+• <one or two practical lines that use the real levels AND the measured odds below, e.g. "small gap, fills 78% of the time: expect a test of Y-Close 27,190 early; bullish while above ON-Low 27,169">
+
+DATA
+Markets (last vs prior close): {markets}
+Megacaps pre-market % change: {movers}
+NQ levels (Y = yesterday's regular session, ON = overnight): {levels}
+Measured odds for today from 221 past sessions (facts, not guesses; use them in the game plan): {odds}
+Today's high-probability level calls (each hit 70%+ in 2026; the game plan must be consistent with them): {calls}
+US economic calendar today (Eastern time): {calendar}
+Earnings (market cap over $20B): {earnings}
+IPOs (recent / upcoming): {ipos}
+Headlines by topic, newest first ([topic] title (source, news-API sentiment if given)): {headlines}
+"""
+
+
+def ask_claude(payload, use_search=True):
+    use_search = use_search and not NO_SEARCH
+    key = os.environ["ANTHROPIC_API_KEY"]
+    body = {
+        "model": MODEL,
+        "max_tokens": 2500,
+        "messages": [{"role": "user", "content": payload}],
+    }
+    if use_search:
+        body["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 6}]
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=json.dumps(body).encode(),
+        headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            res = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        err = e.read().decode(errors="ignore")
+        if use_search:
+            log("Claude call with web search failed, retrying without:", e.code, err[:300])
+            return ask_claude(payload.replace(SEARCH_NOTE, ""), use_search=False)
+        raise RuntimeError(f"Claude API error {e.code}: {err[:500]}")
+    text = "".join(b.get("text", "") for b in res.get("content", []) if b.get("type") == "text")
+    # the final note is the part that starts at "BIAS:"
+    i = text.find("BIAS:")
+    return text[i:].strip() if i >= 0 else text.strip()
+
+
+def post_json(url, body, headers, timeout=180):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def ask_gemini(payload, use_search=True):
+    use_search = use_search and not NO_SEARCH
+    body = {"contents": [{"role": "user", "parts": [{"text": payload}]}],
+            "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7}}
+    if use_search:
+        body["tools"] = [{"google_search": {}}]
+    last = None
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            res = post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+            parts = ((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            return "".join(p.get("text", "") for p in parts)
+        except urllib.error.HTTPError as e:
+            err = e.read().decode(errors="ignore")
+            last = f"{e.code}: {err[:300]}"
+            if e.code == 404:
+                log(f"Gemini model {model} not found, trying the next one.")
+                continue
+            if use_search:
+                log("Gemini with Google Search failed, retrying without:", last)
+                return ask_gemini(payload.replace(SEARCH_NOTE, ""), use_search=False)
+            break
+    raise RuntimeError(f"Gemini error {last}")
+
+
+def ask_groq(payload):
+    res = post_json("https://api.groq.com/openai/v1/chat/completions",
+                    {"model": GROQ_MODEL, "temperature": 0.7, "max_tokens": 3000,
+                     "messages": [{"role": "user", "content": payload.replace(SEARCH_NOTE, "")}]},
+                    {"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"})
+    return res["choices"][0]["message"]["content"]
+
+
+def ask_ai(payload):
+    """Try each brain that is set up, in order: Claude (paid), Gemini (free), Groq (free)."""
+    brains = []
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        brains.append(("Claude", ask_claude))
+    if os.environ.get("GEMINI_API_KEY"):
+        brains.append(("Gemini", ask_gemini))
+    if os.environ.get("GROQ_API_KEY"):
+        brains.append(("Groq", ask_groq))
+    if not brains:
+        raise RuntimeError("No AI key set (add GEMINI_API_KEY)")
+    last = None
+    for name, fn in brains:
+        try:
+            text = fn(payload)
+            i = text.find("BIAS:")
+            if i < 0:
+                raise RuntimeError("reply had no BIAS line")
+            log(f"Bias written by {name}.")
+            return text[i:].strip()
+        except Exception as e:
+            log(f"{name} failed:", e)
+            last = e
+    raise RuntimeError(f"all AI options failed: {last}")
+
+
+def parse_bias(note):
+    m = re.search(r"BIAS:\s*(BULLISH|BEARISH|NEUTRAL)", note, re.I)
+    c = re.search(r"CONFIDENCE:\s*(Low|Medium|High)", note, re.I)
+    return (m.group(1).upper() if m else "NEUTRAL"), (c.group(1).capitalize() if c else "Low")
+
+
+CONF_RANK = {"Low": 0, "Medium": 1, "High": 2}
+
+
+def consensus(payload, deadline):
+    """Two independent reads. A direction is only called when both agree;
+    the lower of the two confidence levels is used."""
+    first = ask_ai(payload)
+    if dt.datetime.now(deadline.tzinfo) > deadline - dt.timedelta(minutes=4):
+        log("Short on time, using a single read.")
+        return first
+    try:
+        second = ask_ai(payload)
+    except Exception as e:
+        log("second read failed, using the first:", e)
+        return first
+    (b1, c1), (b2, c2) = parse_bias(first), parse_bias(second)
+    log(f"read 1: {b1} {c1} | read 2: {b2} {c2}")
+    body = re.sub(r"^CONFIDENCE:.*$", "", re.sub(r"^BIAS:.*$", "", first, flags=re.M | re.I), flags=re.M | re.I).strip()
+    if b1 == b2:
+        conf = c1 if CONF_RANK[c1] <= CONF_RANK[c2] else c2
+        return f"BIAS: {b1}\nCONFIDENCE: {conf}\n{body}"
+    return (f"BIAS: NEUTRAL\nCONFIDENCE: Low\n⚖️ *Two independent reads disagreed ({b1.title()} vs "
+            f"{b2.title()}), so no call today. The news below is mixed.*\n{body}")
+
+
+SEARCH_NOTE = (". Before writing, run quick web searches for anything big the headlines below may miss "
+               "or that needs checking: e.g. 'stock futures this morning', 'stocks moving premarket today', "
+               "and any breaking political or world story in the headlines. Only use what you find, "
+               "and prefer news from the last 24 hours")
+
+
+# ── Discord ─────────────────────────────────────────────────────────────────
+COLORS = {"BULLISH": 0x00C878, "BEARISH": 0xF23645, "NEUTRAL": 0x9598A1}
+ICONS = {"BULLISH": "🟢", "BEARISH": "🔴", "NEUTRAL": "⚪"}
+LABELS = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "NEUTRAL": "NO CALL"}
+
+
+def track_record():
+    rows = load_scores()
+    res = "".join(r.get("call_results", "") for r in rows)
+    called = [r for r in rows if r["result"] in ("win", "loss")]
+    if len(res) < 5:
+        return "Track record: building"
+    lean = ""
+    if len(called) >= 5:
+        w = sum(r["result"] == "win" for r in called)
+        lean = f" · lean {w}/{len(called)}"
+    return f"Level calls {res.count('1')}/{len(res)} ({res.count('1') / len(res) * 100:.0f}%){lean}"
+
+
+def hold_low_conviction(note):
+    """Backtest: Low-confidence calls were right only 45% of the time, so they are
+    shown (and scored) as no call, with the lean kept as information."""
+    bias, conf = parse_bias(note)
+    if bias == "NEUTRAL" or conf != "Low":
+        return note
+    body = "\n".join(l for l in note.splitlines() if not re.search(r"\b(BIAS|CONFIDENCE):", l, re.I)).strip()
+    return (f"BIAS: NEUTRAL\nCONFIDENCE: Low\n*No call today: the lean is {bias.lower()}, but conviction is "
+            f"low and low-conviction calls tested at 45%. Trade the levels and odds.*\n{body}")
+
+
+def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", oddsl="", callsl=""):
+    m = re.search(r"BIAS:\s*(BULLISH|BEARISH|NEUTRAL)", note, re.I)
+    bias = m.group(1).upper() if m else "NEUTRAL"
+    c = re.search(r"CONFIDENCE:\s*(\w+)", note, re.I)
+    conf = c.group(1).capitalize() if c else "?"
+    body = "\n".join(l for l in note.splitlines()
+                     if not re.search(r"\b(BIAS|CONFIDENCE):", l, re.I)).strip()
+
+    if calendar is None:
+        cal_txt = "Calendar unavailable today, check before trading."
+    elif not calendar:
+        cal_txt = "No major US data today."
+    else:
+        rows = []
+        for r in calendar:
+            pt = r["time"].astimezone(POST_TZ).strftime("%-I:%M%p").lower()
+            et = r["time"].astimezone(ET_TZ).strftime("%-I:%M%p").lower()
+            dot = "🔴" if r["impact"] == "High" else ("🟠" if r["impact"] == "Medium" else "🏦")
+            extra = f" (fcst {r['forecast']})" if r["forecast"] else ""
+            rows.append(f"{dot} {pt} PT / {et} ET  {r['title']}{extra}")
+        cal_txt = "\n".join(rows[:10])
+
+    head = f"**{ICONS[bias]} {LABELS[bias]}**" + (f"  ·  Confidence: {conf}" if bias != "NEUTRAL" else "")
+    desc = (f"{callsl}\n\n" if callsl else "") + (f"{head} *(news lean)*\n"
+            f"{daytype}\n{numbers_line}\n{levels}\n{oddsl}\n\n{body}\n\n**Today's events**\n{cal_txt}")
+    return {
+        "title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
+        "description": desc[:4000],
+        "color": COLORS[bias],
+        "footer": {"text": f"G7 News Bias · {track_record()} · not financial advice"},
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+def post_discord(embed):
+    if os.environ.get("DRY_RUN") == "1":
+        print(json.dumps(embed, indent=2, ensure_ascii=False))
+        print("\n----- as it would read -----\n" + embed["title"] + "\n" + embed["description"])
+        return
+    req = urllib.request.Request(
+        os.environ["DISCORD_WEBHOOK_URL"],
+        data=json.dumps({"username": "G7 News Bias", "embeds": [embed]}).encode(),
+        headers={"content-type": "application/json", **UA},
+    )
+    urllib.request.urlopen(req, timeout=30).read()
+    log("Posted to Discord.")
+
+
+# ── scorecard ───────────────────────────────────────────────────────────────
+SCORE_FIELDS = ["date", "bias", "conf", "open", "close", "result", "calls", "call_results"]
+
+
+def load_scores():
+    if not os.path.exists(SCORE_FILE):
+        return []
+    import csv
+    with open(SCORE_FILE, newline="") as f:
+        return [{k: (r.get(k) or "") for k in SCORE_FIELDS} for r in csv.DictReader(f)]
+
+
+def write_scores(rows):
+    import csv
+    with open(SCORE_FILE, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=SCORE_FIELDS)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in SCORE_FIELDS})
+
+
+def save_call(today_et, note, calls=None):
+    bias, conf = parse_bias(note)
+    rows = [r for r in load_scores() if r["date"] != str(today_et)]
+    rows.append({"date": str(today_et), "bias": bias, "conf": conf, "open": "", "close": "", "result": "",
+                 "calls": json.dumps(calls or []), "call_results": ""})
+    write_scores(rows)
+
+
+def session_ohlc():
+    """Today's NQ regular-session open, high, low, close (9:30am-4:00pm ET) from Yahoo."""
+    try:
+        d = json.loads(get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
+                           "?interval=5m&range=1d&includePrePost=true"))["chart"]["result"][0]
+        q = d["indicators"]["quote"][0]
+        op = hi = lo = cl = None
+        for t, o, h, l, c in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"]):
+            hm = dt.datetime.fromtimestamp(t, ET_TZ).strftime("%H%M")
+            if not ("0930" <= hm < "1600") or None in (o, h, l, c):
+                continue
+            if op is None:
+                op = o
+            hi = h if hi is None else max(hi, h)
+            lo = l if lo is None else min(lo, l)
+            cl = c
+        if op:
+            return op, hi, lo, cl
+    except Exception as e:
+        log("yahoo session failed", e)
+    return None, None, None, None
+
+
+def score_today():
+    if dt.datetime.now(ET_TZ).weekday() >= 5:
+        return
+    today = str(dt.datetime.now(ET_TZ).date())
+    if is_holiday(today):
+        log("Holiday, nothing to score.")
+        if dt.datetime.now(ET_TZ).weekday() == 4:
+            post_scorecard(load_scores())
+        return
+    rows = load_scores()
+    row = next((r for r in rows if r["date"] == today), None)
+    if not row:
+        log("No call saved today.")
+        return
+    op, hi, lo, cl = session_ohlc()
+    if not op:
+        log("Could not get today's session prices.")
+        return
+    move = (cl - op) / op * 100
+    row["open"], row["close"] = f"{op:.2f}", f"{cl:.2f}"
+    if row["bias"] == "NEUTRAL":
+        row["result"] = "skip"
+    else:
+        row["result"] = "win" if (move > 0) == (row["bias"] == "BULLISH") else "loss"
+    calls = json.loads(row["calls"] or "[]")
+    row["call_results"] = "".join("1" if grade_call(c, op, hi, lo, cl) else "0" for c in calls)
+    write_scores(rows)
+    log(f"Scored {today}: lean {row['bias']} vs move {move:+.2f}% -> {row['result']}; "
+        f"level calls {row['call_results'].count('1')}/{len(calls)}")
+    if dt.datetime.now(ET_TZ).weekday() == 4 or os.environ.get("FORCE") == "1":
+        post_scorecard(rows)
+
+
+def call_rate(rows):
+    res = "".join(r.get("call_results", "") for r in rows)
+    if not res:
+        return "no calls yet"
+    return f"{res.count('1')}/{len(res)} right ({res.count('1') / len(res) * 100:.0f}%)"
+
+
+def post_scorecard(rows):
+    def rate(rs):
+        called = [r for r in rs if r["result"] in ("win", "loss")]
+        if not called:
+            return "no calls yet"
+        w = sum(r["result"] == "win" for r in called)
+        return f"{w}/{len(called)} right ({w / len(called) * 100:.0f}%)"
+    week_start = str(dt.datetime.now(ET_TZ).date() - dt.timedelta(days=6))
+    week = [r for r in rows if r["date"] >= week_start]
+    lines = []
+    for r in week:
+        cr = r.get("call_results", "")
+        lines.append(f"{r['date'][5:]}  🎯 {cr.count('1')}/{len(cr)}  ·  lean {ICONS.get(r['bias'], '')} "
+                     f"{LABELS.get(r['bias'], r['bias'])} → {r['result'] or '?'}")
+    desc = (f"🎯 **Level calls this week:** {call_rate(week)}\n"
+            f"🎯 **Level calls all time:** {call_rate(rows)}\n"
+            f"News lean this week: {rate(week)} · all time: {rate(rows)}\n"
+            f"(No-call days are not counted for the lean.)\n\n" + "\n".join(lines))
+    post_discord({"title": "📊 G7 News Bias: weekly scorecard", "description": desc[:4000],
+                  "color": 0x2962FF, "footer": {"text": "Graded on NQ's regular session, 9:30am-4:00pm ET"}})
+
+
+def main():
+    if os.environ.get("MODE") == "score":
+        score_today()
+        return
+    plan = plan_run()
+    if not plan:
+        return
+    post_at, deadline = plan
+    sleep_until(post_at - dt.timedelta(minutes=WORK_LEAD_MIN))
+    now_pt = dt.datetime.now(POST_TZ)
+    today_et = dt.datetime.now(ET_TZ).date()
+    markets, movers, numbers_line = fetch_markets()
+    calendar = fetch_calendar(today_et)
+    if is_holiday(today_et, calendar):
+        log("US market holiday, posting a short note.")
+        sleep_until(post_at)
+        post_discord({"title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
+                      "description": "🏖️ **US stock market holiday today.** No bias. Futures trade thin "
+                                     "or not at all. See you next session.",
+                      "color": COLORS["NEUTRAL"], "footer": {"text": "G7 News Bias"}})
+        return
+    headlines = merge_news(alphavantage_news(), finnhub_news(), fetch_headlines())
+    earnings = finnhub_earnings(today_et)
+    if earnings is None:
+        earnings = fetch_earnings(today_et)
+    ipos = finnhub_ipos(today_et)
+    if ipos is None:
+        ipos = fetch_ipos(today_et)
+    levels = nq_levels()
+    today_odds = odds(levels, (markets.get("NQ") or {}).get("last"))
+    today_calls = level_calls(levels, (markets.get("NQ") or {}).get("last"))
+    log(f"news items: {len(headlines)}, levels: {levels}, odds: {today_odds}")
+    cal_for_ai = ("unavailable" if calendar is None else
+                  [{"time_et": r["time"].astimezone(ET_TZ).strftime("%H:%M"), "event": r["title"],
+                    "impact": r["impact"], "forecast": r["forecast"], "previous": r["previous"]}
+                   for r in calendar] or "no major US releases")
+    payload = PROMPT.format(
+        date=now_pt.strftime("%A %B %-d, %Y"), post_time=POST_TIME,
+        search_note=SEARCH_NOTE,
+        markets=json.dumps(markets), movers=json.dumps(movers),
+        levels=json.dumps({k: (round(v, 2) if isinstance(v, float) else v) for k, v in levels.items()} or "unavailable"),
+        odds=json.dumps(today_odds or "unavailable"),
+        calls=json.dumps([c["text"] + f" ({c['pct']}%)" for c in today_calls] or "none today"),
+        calendar=json.dumps(cal_for_ai),
+        earnings=json.dumps(earnings if earnings is not None else "unavailable"),
+        ipos=json.dumps(ipos if ipos is not None else "unavailable"),
+        headlines=json.dumps([f"[{h['topic']}] {h['title']}"
+                              + (f" ({h.get('src', '')}{', ' + h['sentiment'] if h.get('sentiment') else ''})"
+                                 if h.get('src') or h.get('sentiment') else "")
+                              + (f": {h['summary']}" if h['summary'] else "") for h in headlines]),
+    )
+    dtype, lvl, oddsl = day_type(markets, calendar, levels), levels_line(levels), odds_line(today_odds)
+    callsl = calls_section(today_calls)
+    try:
+        note = consensus(payload, deadline)
+    except Exception as e:
+        log("AI failed:", e)
+        note = ("BIAS: NEUTRAL\nCONFIDENCE: Low\n**Bias unavailable today**\n"
+                "• The news check failed this morning. Numbers, levels and events below are still live.")
+        sleep_until(post_at)
+        post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
+        raise
+    note = hold_low_conviction(note)
+    if dt.datetime.now(POST_TZ) > deadline:
+        log(f"Finished after {LATEST_POST}, not posting.")
+        return
+    sleep_until(post_at)
+    post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
+    save_call(today_et, note, today_calls)
+
+
+if __name__ == "__main__":
+    main()
