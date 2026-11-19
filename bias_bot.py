@@ -686,11 +686,15 @@ def post_json(url, body, headers, timeout=180):
         return json.loads(r.read())
 
 
+_SEARCH_REFUSED = False
+
+
 def ask_gemini(payload, use_search=True):
     """Tries each Gemini model in turn. Google Search grounding is dropped if the
     free tier refuses it (429); busy errors (429/500/503) are retried with a pause
     before moving to the next model."""
-    search = use_search and not NO_SEARCH
+    global _SEARCH_REFUSED
+    search = use_search and not NO_SEARCH and not _SEARCH_REFUSED
     last = None
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -717,6 +721,7 @@ def ask_gemini(payload, use_search=True):
                 if e.code == 429 and search:
                     log(f"Google Search not allowed on this key/model ({model}), continuing without it.")
                     search = False
+                    _SEARCH_REFUSED = True
                     continue
                 if e.code in (429, 500, 503):
                     if attempt < 2:
@@ -1066,7 +1071,10 @@ def main():
         return
     sleep_until(post_at)
     post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
-    save_call(today_et, note, today_calls)
+    if os.environ.get("FORCE") == "1":
+        log("Manual test run: not saved to the scorecard.")
+    else:
+        save_call(today_et, note, today_calls)
 
 
 if __name__ == "__main__":
