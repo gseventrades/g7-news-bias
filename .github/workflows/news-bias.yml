@@ -3,10 +3,14 @@ name: G7 News Bias
 on:
   schedule:
     # Morning post at 6:00am Pacific on weekdays (never later than 6:20).
-    # GitHub wakes it at 5:25 (two times because of daylight saving; the script
-    # runs the right one), it gathers the news at 5:45 and posts at 6:00.
-    - cron: "25 12 * * 1-5"   # summer (PDT)
-    - cron: "25 13 * * 1-5"   # winter (PST)
+    # GitHub wakes it twice (5:15 and 5:35am Pacific) in case one wake-up is late
+    # or skipped; the first posts, the second sees "posted today" and exits.
+    # Each time is listed for both daylight-saving seasons; the wrong season's
+    # wake-ups exit straight away.
+    - cron: "15 12 * * 1-5"   # summer (PDT) 5:15am
+    - cron: "35 12 * * 1-5"   # summer (PDT) 5:35am
+    - cron: "15 13 * * 1-5"   # winter (PST) 5:15am
+    - cron: "35 13 * * 1-5"   # winter (PST) 5:35am
     # Scorecard after the 4pm ET close (scores the day; posts the weekly card on Fridays)
     - cron: "30 21 * * 1-5"
   workflow_dispatch:            # "Run workflow" button
@@ -63,10 +67,12 @@ jobs:
         if: always()
         run: |
           [ -f scorecard.csv ] && git add scorecard.csv
+          [ -f last_post.txt ] && git add last_post.txt
           git add backtest/
           if [ -n "$(git status --porcelain)" ]; then
             git config user.name "g7-news-bias"
             git config user.email "g7-news-bias@users.noreply.github.com"
             git commit -m "update scorecard / backtest results"
+            git pull --rebase --quiet || true
             git push
           fi
