@@ -38,7 +38,8 @@ POST_TZ = ZoneInfo(os.environ.get("POST_TZ", "America/Los_Angeles"))
 POST_TIME = os.environ.get("POST_TIME", "06:00")
 LATEST_POST = os.environ.get("LATEST_POST", "06:20")   # never post after this
 WORK_LEAD_MIN = 15                                       # start gathering 15 min before the post time
-CRON_LEAD_MIN = 35                                       # GitHub wakes the job 35 min before the post time
+MAX_EARLY_MIN = 60     # a scheduled wake-up more than 60 min early is the other season's, so it exits
+MARKER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_post.txt")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 # Tried in order: if Google retires a name, the next one is used.
 GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-flash-latest",
@@ -123,10 +124,24 @@ def _at(now, hhmm):
     return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
 
+def posted_today(day):
+    try:
+        return open(MARKER_FILE).read().strip() == str(day)
+    except OSError:
+        return False
+
+
+def mark_posted(day):
+    with open(MARKER_FILE, "w") as f:
+        f.write(str(day) + "\n")
+
+
 def plan_run():
     """Returns (post_at, deadline) for today's run, or None to skip.
-    GitHub runs two schedules (one per daylight-saving season); only the one
-    that lands CRON_LEAD_MIN before the post time continues."""
+    GitHub wakes the bot twice each morning (5:15 and 5:35am Pacific) in case one
+    wake-up is late or skipped. The first one posts; the second sees the
+    'posted today' marker and exits. Wake-ups meant for the other daylight-saving
+    season land over an hour early or after 6:20 and exit too."""
     now = dt.datetime.now(POST_TZ)
     if os.environ.get("FORCE") == "1":
         return now, now + dt.timedelta(minutes=20)
@@ -134,18 +149,14 @@ def plan_run():
         log("Weekend, nothing to post.")
         return None
     post_at, deadline = _at(now, POST_TIME), _at(now, LATEST_POST)
-    sched = os.environ.get("SCHEDULE", "")  # e.g. "25 13 * * 1-5"
-    if sched:
-        s_min, s_hr = map(int, sched.split()[:2])
-        expected = post_at.astimezone(dt.timezone.utc) - dt.timedelta(minutes=CRON_LEAD_MIN)
-        if (s_hr, s_min) != (expected.hour, expected.minute):
-            log(f"Schedule {sched} is the other season's run, skipping.")
-            return None
-    if now > deadline:
-        log(f"GitHub started the job too late ({now:%H:%M}), past {LATEST_POST}. Skipping.")
+    if posted_today(now.date()):
+        log("Already posted today, nothing to do.")
         return None
-    if (post_at - now) > dt.timedelta(hours=2):
-        log("Too early, skipping.")
+    if post_at - now > dt.timedelta(minutes=MAX_EARLY_MIN):
+        log("Too early (this wake-up is for the other daylight-saving season), exiting.")
+        return None
+    if now > deadline:
+        log(f"Started too late ({now:%H:%M}), past {LATEST_POST}. Skipping.")
         return None
     return post_at, deadline
 
@@ -1045,6 +1056,8 @@ def main():
                       "description": "🏖️ **US stock market holiday today.** No bias. Futures trade thin "
                                      "or not at all. See you next session.",
                       "color": COLORS["NEUTRAL"], "footer": {"text": "G7 News Bias"}})
+        if os.environ.get("FORCE") != "1":
+            mark_posted(now_pt.date())
         return
     headlines = merge_news(alphavantage_news(), finnhub_news(), fetch_headlines())
     earnings = finnhub_earnings(today_et)
@@ -1089,6 +1102,8 @@ def main():
             raise
         sleep_until(post_at)
         post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
+        if os.environ.get("FORCE") != "1":
+            mark_posted(now_pt.date())
         raise
     note = hold_low_conviction(note)
     if dt.datetime.now(POST_TZ) > deadline:
@@ -1100,6 +1115,7 @@ def main():
         log("Manual test run: not saved to the scorecard.")
     else:
         save_call(today_et, note, today_calls)
+        mark_posted(now_pt.date())
 
 
 if __name__ == "__main__":
