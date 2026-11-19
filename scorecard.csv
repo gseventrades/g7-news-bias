@@ -1,2 +1,0 @@
-date,bias,conf,open,close,result,calls,call_results
-2026-11-19,BEARISH,Medium,,,,"[{""kind"": ""no_touch"", ""level"": 27191.5, ""pct"": 84, ""text"": ""Does NOT come back to yesterday's close 27,191.50""}, {""kind"": ""below"", ""level"": 26505.5, ""pct"": 77, ""text"": ""Breaks the overnight low 26,505.50""}, {""kind"": ""close_below"", ""level"": 26921.75, ""pct"": 70, ""text"": ""Closes below yesterday's low 26,921.75""}]",
