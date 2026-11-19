@@ -687,28 +687,51 @@ def post_json(url, body, headers, timeout=180):
 
 
 def ask_gemini(payload, use_search=True):
-    use_search = use_search and not NO_SEARCH
-    body = {"contents": [{"role": "user", "parts": [{"text": payload}]}],
-            "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7}}
-    if use_search:
-        body["tools"] = [{"google_search": {}}]
+    """Tries each Gemini model in turn. Google Search grounding is dropped if the
+    free tier refuses it (429); busy errors (429/500/503) are retried with a pause
+    before moving to the next model."""
+    search = use_search and not NO_SEARCH
     last = None
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            res = post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-            parts = ((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-            return "".join(p.get("text", "") for p in parts)
-        except urllib.error.HTTPError as e:
-            err = e.read().decode(errors="ignore")
-            last = f"{e.code}: {err[:300]}"
-            if e.code == 404:
-                log(f"Gemini model {model} not found, trying the next one.")
-                continue
-            if use_search:
-                log("Gemini with Google Search failed, retrying without:", last)
-                return ask_gemini(payload.replace(SEARCH_NOTE, ""), use_search=False)
-            break
+        for attempt in range(3):
+            text = payload if search else payload.replace(SEARCH_NOTE, "")
+            body = {"contents": [{"role": "user", "parts": [{"text": text}]}],
+                    "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7}}
+            if search:
+                body["tools"] = [{"google_search": {}}]
+            try:
+                res = post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+                parts = ((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                out = "".join(p.get("text", "") for p in parts)
+                if out.strip():
+                    log(f"Gemini answered ({model}{', with Google Search' if search else ''}).")
+                    return out
+                last = f"{model}: empty reply"
+            except urllib.error.HTTPError as e:
+                err = e.read().decode(errors="ignore")
+                last = f"{model} {e.code}: {err[:200]}"
+                if e.code == 404:
+                    log(f"Gemini model {model} not found, trying the next one.")
+                    break
+                if e.code == 429 and search:
+                    log(f"Google Search not allowed on this key/model ({model}), continuing without it.")
+                    search = False
+                    continue
+                if e.code in (429, 500, 503):
+                    if attempt < 2:
+                        log(f"Gemini {model} busy ({e.code}), retrying in {15 * (attempt + 1)}s.")
+                        time.sleep(15 * (attempt + 1))
+                        continue
+                    log(f"Gemini {model} still busy, trying the next model.")
+                    break
+                if search:
+                    search = False
+                    continue
+                break
+            except Exception as e:
+                last = f"{model}: {e}"
+                break
     raise RuntimeError(f"Gemini error {last}")
 
 
