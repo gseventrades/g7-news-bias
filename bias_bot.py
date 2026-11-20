@@ -852,15 +852,9 @@ LABELS = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "NEUTRAL": "NO CALL"}
 
 def track_record():
     rows = load_scores()
-    res = "".join(r.get("call_results", "") for r in rows)
-    called = [r for r in rows if r["result"] in ("win", "loss")]
-    if len(res) < 5:
+    if len("".join(r.get("call_results", "") for r in rows)) < 5:
         return "Track record: building"
-    lean = ""
-    if len(called) >= 5:
-        w = sum(r["result"] == "win" for r in called)
-        lean = f" · lean {w}/{len(called)}"
-    return f"Level calls {res.count('1')}/{len(res)} ({res.count('1') / len(res) * 100:.0f}%){lean}"
+    return f"Calls {call_rate(rows)} · lean {lean_rate(rows)}"
 
 
 def hold_low_conviction(note):
@@ -870,8 +864,18 @@ def hold_low_conviction(note):
     if bias == "NEUTRAL" or conf != "Low":
         return note
     body = "\n".join(l for l in note.splitlines() if not re.search(r"\b(BIAS|CONFIDENCE):", l, re.I)).strip()
-    return (f"BIAS: NEUTRAL\nCONFIDENCE: Low\n*No call today: the lean is {bias.lower()}, but conviction is "
-            f"low. Trade the levels and odds.*\n{body}")
+    return (f"BIAS: NEUTRAL\nCONFIDENCE: Low\nLEAN: {bias}\n*No call today, but the lean is {bias.lower()} "
+            f"(low conviction). Trade the levels and odds.*\n{body}")
+
+
+def parse_lean(note):
+    """The direction the bot leans: the call itself on Medium+ days, the
+    low-conviction lean on no-call days, or '' when it has no lean at all."""
+    bias, _ = parse_bias(note)
+    if bias != "NEUTRAL":
+        return bias
+    m = re.search(r"LEAN:\s*(BULLISH|BEARISH)", note, re.I)
+    return m.group(1).upper() if m else ""
 
 
 def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", oddsl="", callsl=""):
@@ -880,7 +884,8 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
     c = re.search(r"CONFIDENCE:\s*(\w+)", note, re.I)
     conf = c.group(1).capitalize() if c else "?"
     body = "\n".join(l for l in note.splitlines()
-                     if not re.search(r"\b(BIAS|CONFIDENCE):", l, re.I)).strip()
+                     if not re.search(r"\b(BIAS|CONFIDENCE|LEAN):", l, re.I)).strip()
+    lean = parse_lean(note)
 
     if calendar is None:
         cal_txt = "Calendar unavailable today, check before trading."
@@ -896,8 +901,13 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
             rows.append(f"{dot} {pt} PT / {et} ET  {r['title']}{extra}")
         cal_txt = "\n".join(rows[:10])
 
-    head = f"**{ICONS[bias]} {LABELS[bias]}**" + (f"  ·  Confidence: {conf}" if bias != "NEUTRAL" else "")
-    desc = (f"{callsl}\n\n" if callsl else "") + (f"{head} *(news lean)*\n"
+    if bias != "NEUTRAL":
+        head = f"**{ICONS[bias]} {LABELS[bias]}**  ·  Confidence: {conf}"
+    elif lean:
+        head = f"**{ICONS['NEUTRAL']} NO CALL**  ·  leaning {ICONS[lean]} {lean.lower()}"
+    else:
+        head = f"**{ICONS['NEUTRAL']} NO CALL**"
+    desc = (f"{callsl}\n\n" if callsl else "") + (f"{head}\n"
             f"{daytype}\n{numbers_line}\n{levels}\n{oddsl}\n\n{body}\n\n**Today's events**\n{cal_txt}")
     return {
         "title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
@@ -930,7 +940,8 @@ def post_discord(embed, ping=False):
 
 
 # ── scorecard ───────────────────────────────────────────────────────────────
-SCORE_FIELDS = ["date", "bias", "conf", "open", "close", "result", "calls", "call_results"]
+SCORE_FIELDS = ["date", "bias", "conf", "open", "close", "result", "calls", "call_results",
+                "lean", "lean_result"]
 
 
 def load_scores():
@@ -954,7 +965,7 @@ def save_call(today_et, note, calls=None):
     bias, conf = parse_bias(note)
     rows = [r for r in load_scores() if r["date"] != str(today_et)]
     rows.append({"date": str(today_et), "bias": bias, "conf": conf, "open": "", "close": "", "result": "",
-                 "calls": json.dumps(calls or []), "call_results": ""})
+                 "calls": json.dumps(calls or []), "call_results": "", "lean": parse_lean(note), "lean_result": ""})
     write_scores(rows)
 
 
@@ -987,8 +998,6 @@ def score_today():
     today = str(dt.datetime.now(ET_TZ).date())
     if is_holiday(today):
         log("Holiday, nothing to score.")
-        if dt.datetime.now(ET_TZ).weekday() == 4:
-            post_scorecard(load_scores())
         return
     rows = load_scores()
     row = next((r for r in rows if r["date"] == today), None)
@@ -999,48 +1008,74 @@ def score_today():
     if not op:
         log("Could not get today's session prices.")
         return
-    move = (cl - op) / op * 100
+    up = cl > op
     row["open"], row["close"] = f"{op:.2f}", f"{cl:.2f}"
-    if row["bias"] == "NEUTRAL":
-        row["result"] = "skip"
-    else:
-        row["result"] = "win" if (move > 0) == (row["bias"] == "BULLISH") else "loss"
+    row["result"] = "skip" if row["bias"] == "NEUTRAL" else ("win" if up == (row["bias"] == "BULLISH") else "loss")
+    if row.get("lean"):
+        row["lean_result"] = "win" if up == (row["lean"] == "BULLISH") else "loss"
     calls = json.loads(row["calls"] or "[]")
     row["call_results"] = "".join("1" if grade_call(c, op, hi, lo, cl) else "0" for c in calls)
     write_scores(rows)
-    log(f"Scored {today}: lean {row['bias']} vs move {move:+.2f}% -> {row['result']}; "
+    log(f"Scored {today}: lean {row.get('lean') or 'none'} -> {row.get('lean_result') or '-'}; "
         f"level calls {row['call_results'].count('1')}/{len(calls)}")
-    if dt.datetime.now(ET_TZ).weekday() == 4 or os.environ.get("FORCE") == "1":
-        post_scorecard(rows)
+    post_results(row, calls, op, hi, lo, cl, rows)
 
 
 def call_rate(rows):
     res = "".join(r.get("call_results", "") for r in rows)
     if not res:
         return "no calls yet"
-    return f"{res.count('1')}/{len(res)} right ({res.count('1') / len(res) * 100:.0f}%)"
+    return f"{res.count('1')}/{len(res)} ({res.count('1') / len(res) * 100:.0f}%)"
+
+
+def lean_rate(rows):
+    done = [r for r in rows if r.get("lean_result") in ("win", "loss")]
+    if not done:
+        return "no leans yet"
+    w = sum(r["lean_result"] == "win" for r in done)
+    return f"{w}/{len(done)} ({w / len(done) * 100:.0f}%)"
+
+
+def post_results(row, calls, op, hi, lo, cl, rows):
+    """After the close: how today's calls and lean did, plus running totals.
+    On Fridays it also shows the week."""
+    f = lambda v: f"{v:,.2f}"
+    move = (cl - op) / op * 100
+    res = row["call_results"]
+    lines = [f"NQ today: open {f(op)} → close {f(cl)} (**{move:+.2f}%**) · high {f(hi)} · low {f(lo)}", ""]
+    if calls:
+        lines.append(f"🎯 **Calls: {res.count('1')}/{len(res)} hit**")
+        lines += [f"{'✅' if ok == '1' else '❌'} {c['text']}" for c, ok in zip(calls, res)]
+        lines.append("")
+    lean = row.get("lean")
+    if lean:
+        tag = (f"{ICONS[row['bias']]} {row['bias'].title()} ({row['conf']})" if row["bias"] != "NEUTRAL"
+               else f"{ICONS['NEUTRAL']} No call, leaning {ICONS[lean]} {lean.lower()}")
+        verdict = "✅ right" if row["lean_result"] == "win" else "❌ wrong"
+        lines.append(f"**News lean:** {tag} → {verdict}")
+    else:
+        lines.append(f"**News lean:** {ICONS['NEUTRAL']} No call, no lean")
+    now = dt.datetime.now(ET_TZ).date()
+    week = [r for r in rows if r["date"] >= str(now - dt.timedelta(days=now.weekday()))]
+    lines += ["", f"**This week:** 🎯 calls {call_rate(week)} · lean {lean_rate(week)}",
+              f"**All time:** 🎯 calls {call_rate(rows)} · lean {lean_rate(rows)}"]
+    if now.weekday() == 4:
+        lines += ["", "**Week recap**"]
+        for r in week:
+            cr = r.get("call_results", "")
+            lr = {"win": "✅", "loss": "❌"}.get(r.get("lean_result", ""), "—")
+            lines.append(f"{dt.date.fromisoformat(r['date']):%a %b %-d}: 🎯 {cr.count('1')}/{len(cr)} · lean {lr}")
+    good = (res.count("1") * 2 >= len(res)) if res else True
+    post_discord({"title": f"📊 Results: {now:%a %b %-d}", "description": "\n".join(lines)[:4000],
+                  "color": 0x00C878 if good else 0xF23645,
+                  "footer": {"text": "G7 News Bias · graded on the 9:30am-4:00pm ET session · not financial advice"}})
 
 
 def post_scorecard(rows):
-    def rate(rs):
-        called = [r for r in rs if r["result"] in ("win", "loss")]
-        if not called:
-            return "no calls yet"
-        w = sum(r["result"] == "win" for r in called)
-        return f"{w}/{len(called)} right ({w / len(called) * 100:.0f}%)"
-    week_start = str(dt.datetime.now(ET_TZ).date() - dt.timedelta(days=6))
-    week = [r for r in rows if r["date"] >= week_start]
-    lines = []
-    for r in week:
-        cr = r.get("call_results", "")
-        lines.append(f"{r['date'][5:]}  🎯 {cr.count('1')}/{len(cr)}  ·  lean {ICONS.get(r['bias'], '')} "
-                     f"{LABELS.get(r['bias'], r['bias'])} → {r['result'] or '?'}")
-    desc = (f"🎯 **Level calls this week:** {call_rate(week)}\n"
-            f"🎯 **Level calls all time:** {call_rate(rows)}\n"
-            f"News lean this week: {rate(week)} · all time: {rate(rows)}\n"
-            f"(No-call days are not counted for the lean.)\n\n" + "\n".join(lines))
-    post_discord({"title": "📊 G7 News Bias: weekly scorecard", "description": desc[:4000],
-                  "color": 0x2962FF, "footer": {"text": "Graded on NQ's regular session, 9:30am-4:00pm ET"}})
+    """Kept for manual use: totals only."""
+    post_discord({"title": "📊 G7 News Bias: scorecard",
+                  "description": f"🎯 Calls: {call_rate(rows)}\nNews lean: {lean_rate(rows)}",
+                  "color": 0x2962FF, "footer": {"text": "G7 News Bias"}})
 
 
 def main():
