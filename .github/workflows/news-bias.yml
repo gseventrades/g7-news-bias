@@ -16,10 +16,10 @@ on:
   workflow_dispatch:            # "Run workflow" button
     inputs:
       mode:
-        description: "morning = post the bias now, score = score today + scorecard, backtest = replay past mornings"
+        description: "morning = post now, score = grade today + results post, backtest = replay past mornings, dryrun = full morning run that prints the post in the log instead of posting"
         default: morning
         type: choice
-        options: [morning, score, backtest]
+        options: [morning, score, backtest, dryrun]
       bt_start:
         description: "backtest only: first day (YYYY-MM-DD)"
         default: "2026-07-01"
@@ -56,6 +56,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           MODE: ${{ github.event.schedule == '30 21 * * 1-5' && 'score' || inputs.mode || 'morning' }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          DRY_RUN: ${{ inputs.mode == 'dryrun' && '1' || '0' }}
           BT_START: ${{ inputs.bt_start }}
           BT_END: ${{ inputs.bt_end }}
         run: |
