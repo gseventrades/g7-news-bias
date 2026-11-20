@@ -499,11 +499,11 @@ def odds(levels, price):
             out["on_high_break_pct"], out["on_low_break_pct"] = ON_BREAK[zone]
     if ph and pl:
         if price > ph:
-            out["vs_yesterday"] = "above Y-High: closed above it 76% of the time"
+            out["vs_yesterday"] = "above Y-High: closes above it 76%"
         elif price < pl:
-            out["vs_yesterday"] = "below Y-Low: closed below it 70% of the time"
+            out["vs_yesterday"] = "below Y-Low: closes below it 70%"
         else:
-            out["vs_yesterday"] = "inside yesterday's range: broke Y-High 53%, Y-Low 40% of the time"
+            out["vs_yesterday"] = "inside yesterday's range: breaks Y-High 53%, Y-Low 40%"
     return out
 
 
@@ -518,7 +518,7 @@ def odds_line(o):
     if "vs_yesterday" in o:
         v = o["vs_yesterday"]
         bits.append(v[0].upper() + v[1:])
-    return "**Odds today** (221-day history): " + " · ".join(bits)
+    return "**Odds today:** " + " · ".join(bits)
 
 
 # ── high-probability level calls ────────────────────────────────────────────
@@ -570,7 +570,7 @@ def grade_call(c, op, hi, lo, cl):
 def calls_section(calls):
     if not calls:
         return ""
-    return "🎯 **Today's calls** (hit rate in 2026):\n" + "\n".join(f"• {c['text']}: **{c['pct']}%**" for c in calls)
+    return "🎯 **Today's calls**\n" + "\n".join(f"• {c['text']}: **{c['pct']}%**" for c in calls)
 
 
 # ── day type ────────────────────────────────────────────────────────────────
@@ -634,6 +634,8 @@ How to weigh it:
 - The news of the world right now: politics (White House, tariffs, trade deals, Congress, shutdowns, elections), geopolitics (wars, China, Russia, Middle East, sanctions), Fed speakers, AI/semis, big IPOs, scandals or drama around major companies or leaders. Decide which stories actually matter to markets today and which are noise.
 Be honest. If the signals conflict, say NEUTRAL. Never invent numbers or events that are not in the data{search_note}.
 
+Writing rules: this note goes to traders. NEVER mention backtests, testing, replays, track records, "historical", "measured", "221 sessions/days", "in 2026", hit rates or how any number was worked out. State odds plainly, e.g. "breaks the overnight low 77%". Do not repeat the level calls list; it is shown above your note.
+
 Reply in EXACTLY this format, plain text with Discord markdown, max 1400 characters, no preamble:
 BIAS: <BULLISH|BEARISH|NEUTRAL>
 CONFIDENCE: <Low|Medium|High>
@@ -647,7 +649,7 @@ CONFIDENCE: <Low|Medium|High>
 **What would flip it**
 • <one line>
 **Game plan**
-• <one or two practical lines that use the real levels AND the measured odds below, e.g. "small gap, fills 78% of the time: expect a test of Y-Close 27,190 early; bullish while above ON-Low 27,169">
+• <one or two practical lines that use the real levels AND the odds below, e.g. "small gap, fills 78%: expect a test of Y-Close 27,190 early; bullish while above ON-Low 27,169">
 
 DATA
 Markets (last vs prior close): {markets}
@@ -869,7 +871,7 @@ def hold_low_conviction(note):
         return note
     body = "\n".join(l for l in note.splitlines() if not re.search(r"\b(BIAS|CONFIDENCE):", l, re.I)).strip()
     return (f"BIAS: NEUTRAL\nCONFIDENCE: Low\n*No call today: the lean is {bias.lower()}, but conviction is "
-            f"low and low-conviction calls tested at 45%. Trade the levels and odds.*\n{body}")
+            f"low. Trade the levels and odds.*\n{body}")
 
 
 def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", oddsl="", callsl=""):
@@ -906,14 +908,21 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
     }
 
 
-def post_discord(embed):
+def post_discord(embed, ping=False):
+    """ping=True adds @everyone (used for the 6am morning post only)."""
+    payload = {"username": "G7 News Bias", "embeds": [embed]}
+    if ping:
+        payload["content"] = "@everyone"
+        payload["allowed_mentions"] = {"parse": ["everyone"]}
+    else:
+        payload["allowed_mentions"] = {"parse": []}
     if os.environ.get("DRY_RUN") == "1":
-        print(json.dumps(embed, indent=2, ensure_ascii=False))
+        print(("@everyone\n" if ping else "") + json.dumps(embed, indent=2, ensure_ascii=False))
         print("\n----- as it would read -----\n" + embed["title"] + "\n" + embed["description"])
         return
     req = urllib.request.Request(
         os.environ["DISCORD_WEBHOOK_URL"],
-        data=json.dumps({"username": "G7 News Bias", "embeds": [embed]}).encode(),
+        data=json.dumps(payload).encode(),
         headers={"content-type": "application/json", **UA},
     )
     urllib.request.urlopen(req, timeout=30).read()
@@ -1101,7 +1110,7 @@ def main():
             log(f"Past {LATEST_POST}, not posting.")
             raise
         sleep_until(post_at)
-        post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
+        post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl), ping=True)
         if os.environ.get("FORCE") != "1":
             mark_posted(now_pt.date())
         raise
@@ -1110,7 +1119,7 @@ def main():
         log(f"Finished after {LATEST_POST}, not posting.")
         return
     sleep_until(post_at)
-    post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl))
+    post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl), ping=True)
     if os.environ.get("FORCE") == "1":
         log("Manual test run: not saved to the scorecard.")
     else:
