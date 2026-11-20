@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 150         # backtests take ~30-60 min; normal runs finish in minutes
     steps:
       - uses: actions/checkout@v4
+      - name: Get the latest files (another run may have just posted)
+        run: git fetch --quiet --depth=1 origin main && git reset --quiet --hard FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
