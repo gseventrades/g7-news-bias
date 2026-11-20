@@ -400,12 +400,27 @@ def alphavantage_news(hours=20):
         return []
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y%m%dT%H%M")
     out = []
-    for topic, label in AV_TOPICS.items():
+    simple = False   # free keys may refuse the extra options; then ask the plain way
+    for i, (topic, label) in enumerate(AV_TOPICS.items()):
+        if i:
+            time.sleep(1.5)   # free keys allow about 1 request per second
         try:
-            d = json.loads(get("https://www.alphavantage.co/query?" + urllib.parse.urlencode(
-                {"function": "NEWS_SENTIMENT", "topics": topic, "time_from": since,
-                 "sort": "RELEVANCE", "limit": 50, "apikey": ALPHAV})))
+            def ask(plain):
+                q = {"function": "NEWS_SENTIMENT", "topics": topic, "apikey": ALPHAV}
+                if not plain:
+                    q.update({"time_from": since, "sort": "RELEVANCE", "limit": 50})
+                return json.loads(get("https://www.alphavantage.co/query?" + urllib.parse.urlencode(q)))
+            d = ask(simple)
+            if not simple and "premium" in str(d.get("Information", "")).lower():
+                simple = True
+                time.sleep(1.5)
+                d = ask(True)
+            if "premium" in str(d.get("Information", "")).lower():
+                log("alphavantage news not available on this free key, skipping it (Finnhub covers news).")
+                break
             for n in (d.get("feed") or [])[:15]:
+                if n.get("time_published", "") < since:
+                    continue
                 when = dt.datetime.strptime(n["time_published"], "%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc)
                 out.append({"topic": label, "title": n["title"].strip(), "summary": (n.get("summary") or "")[:200],
                             "when": when.isoformat(), "src": n.get("source", ""),
