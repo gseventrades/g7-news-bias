@@ -35,11 +35,14 @@ from zoneinfo import ZoneInfo
 UA = {"User-Agent": "Mozilla/5.0 (G7NewsBias/1.0)"}
 ET_TZ = ZoneInfo("America/New_York")
 POST_TZ = ZoneInfo(os.environ.get("POST_TZ", "America/Los_Angeles"))
-POST_TIME = os.environ.get("POST_TIME", "06:00")
-LATEST_POST = os.environ.get("LATEST_POST", "06:20")   # never post after this
+POST_TIME = os.environ.get("POST_TIME", "06:15")
+LATEST_POST = os.environ.get("LATEST_POST", "06:30")   # never post after this
+SCORE_TIME = os.environ.get("SCORE_TIME", "14:15")     # results post (after the 1pm PT close)
 WORK_LEAD_MIN = 15                                       # start gathering 15 min before the post time
-MAX_EARLY_MIN = 60     # a scheduled wake-up more than 60 min early is the other season's, so it exits
+MAX_EARLY_MIN = 75     # a scheduled wake-up more than 75 min early is the other season's, so it exits
+SCORE_MAX_EARLY_MIN = 100
 MARKER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_post.txt")
+SCORE_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_score.txt")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 # Tried in order: if Google retires a name, the next one is used.
 GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-flash-latest",
@@ -124,24 +127,24 @@ def _at(now, hhmm):
     return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
 
-def posted_today(day):
+def posted_today(day, path=None):
     try:
-        return open(MARKER_FILE).read().strip() == str(day)
+        return open(path or MARKER_FILE).read().strip() == str(day)
     except OSError:
         return False
 
 
-def mark_posted(day):
-    with open(MARKER_FILE, "w") as f:
+def mark_posted(day, path=None):
+    with open(path or MARKER_FILE, "w") as f:
         f.write(str(day) + "\n")
 
 
 def plan_run():
     """Returns (post_at, deadline) for today's run, or None to skip.
-    GitHub wakes the bot twice each morning (5:15 and 5:35am Pacific) in case one
+    GitHub wakes the bot twice each morning (5:30 and 5:47am Pacific) in case one
     wake-up is late or skipped. The first one posts; the second sees the
     'posted today' marker and exits. Wake-ups meant for the other daylight-saving
-    season land over an hour early or after 6:20 and exit too."""
+    season land over 75 min early or after 6:30 and exit too."""
     now = dt.datetime.now(POST_TZ)
     if os.environ.get("FORCE") == "1":
         return now, now + dt.timedelta(minutes=20)
@@ -713,7 +716,8 @@ def ask_claude(payload, use_search=True):
     return text[i:].strip() if i >= 0 else text.strip()
 
 
-_DEADLINE = None   # set by main(): the AI must give up in time for a 6:20 post
+_DEADLINE = None   # set by main(): the AI must give up in time for a 6:30 post
+_POST_AT = None    # set by main(): a second AI read is skipped if it would delay the 6:15 post
 
 
 def ai_seconds_left():
@@ -831,11 +835,29 @@ def parse_bias(note):
 CONF_RANK = {"Low": 0, "Medium": 1, "High": 2}
 
 
+def ask_ai_patiently(payload):
+    """Free AI is sometimes overloaded for a few minutes. Keep trying (every 45s)
+    until there are only ~2 minutes left before the latest post time."""
+    rnd = 0
+    while True:
+        try:
+            return ask_ai(payload)
+        except Exception as e:
+            rnd += 1
+            left = ai_seconds_left()
+            if left < 75:
+                raise
+            wait = min(45, left - 60)
+            log(f"All AI busy (round {rnd}), trying again in {wait:.0f}s. {left / 60:.1f} min left.")
+            time.sleep(wait)
+
+
 def consensus(payload, deadline):
     """Two independent reads. A direction is only called when both agree;
     the lower of the two confidence levels is used."""
-    first = ask_ai(payload)
-    if dt.datetime.now(deadline.tzinfo) > deadline - dt.timedelta(minutes=4):
+    first = ask_ai_patiently(payload)
+    now = dt.datetime.now(deadline.tzinfo)
+    if now > deadline - dt.timedelta(minutes=4) or (_POST_AT and now > _POST_AT - dt.timedelta(minutes=2)):
         log("Short on time, using a single read.")
         return first
     try:
@@ -1093,16 +1115,56 @@ def post_scorecard(rows):
                   "color": 0x2962FF, "footer": {"text": "G7 News Bias"}})
 
 
+def backup_note(headlines, earnings):
+    """Used only when every AI is down: no lean, but the top headlines and earnings still go out."""
+    top = [h for h in headlines if h.get("topic") in ("markets", "economy", "fed", "tech", "politics", "world")][:6] \
+        or headlines[:6]
+    lines = ["BIAS: NEUTRAL", "CONFIDENCE: Low", "*No call today: the news read was unavailable this morning. "
+             "Trade the levels and odds.*", "", "**Top headlines**"]
+    lines += [f"• {h['title'][:140]}" for h in top] or ["• Headlines unavailable."]
+    if isinstance(earnings, dict):
+        bits = [f"{k.replace('_', ' ')}: {', '.join(v[:6])}" for k, v in earnings.items() if v]
+        if bits:
+            lines += ["", "**Earnings**"] + [f"• {b}" for b in bits]
+    return "\n".join(lines)
+
+
+def plan_score():
+    """Wake-ups come early (GitHub runs late in the afternoon); wait until 2:15pm PT."""
+    now = dt.datetime.now(POST_TZ)
+    if os.environ.get("FORCE") == "1":
+        return now
+    if now.weekday() >= 5:
+        return None
+    if posted_today(now.date(), SCORE_MARKER):
+        log("Results already posted today, nothing to do.")
+        return None
+    at = _at(now, SCORE_TIME)
+    if at - now > dt.timedelta(minutes=SCORE_MAX_EARLY_MIN):
+        log("Too early (this wake-up is for the other daylight-saving season), exiting.")
+        return None
+    if now > _at(now, "17:00"):
+        log("Too late for today's results, skipping.")
+        return None
+    return at
+
+
 def main():
     if os.environ.get("MODE") == "score":
+        at = plan_score()
+        if not at:
+            return
+        sleep_until(at)
         score_today()
+        if os.environ.get("FORCE") != "1":
+            mark_posted(dt.datetime.now(POST_TZ).date(), SCORE_MARKER)
         return
     plan = plan_run()
     if not plan:
         return
     post_at, deadline = plan
-    global _DEADLINE
-    _DEADLINE = deadline
+    global _DEADLINE, _POST_AT
+    _DEADLINE, _POST_AT = deadline, post_at
     sleep_until(post_at - dt.timedelta(minutes=WORK_LEAD_MIN))
     now_pt = dt.datetime.now(POST_TZ)
     today_et = dt.datetime.now(ET_TZ).date()
@@ -1154,16 +1216,16 @@ def main():
         note = consensus(payload, deadline)
     except Exception as e:
         log("AI failed:", e)
-        note = ("BIAS: NEUTRAL\nCONFIDENCE: Low\n**Bias unavailable today**\n"
-                "• The news check failed this morning. Numbers, levels and events below are still live.")
+        note = backup_note(headlines, earnings)
         if dt.datetime.now(POST_TZ) > deadline:
             log(f"Past {LATEST_POST}, not posting.")
             raise
         sleep_until(post_at)
         post_discord(build_embed(note, numbers_line, calendar, now_pt, dtype, lvl, oddsl, callsl), ping=True)
         if os.environ.get("FORCE") != "1":
+            save_call(today_et, note, today_calls)   # so the afternoon results still grade the calls
             mark_posted(now_pt.date())
-        raise
+        return
     note = hold_low_conviction(note)
     if dt.datetime.now(POST_TZ) > deadline:
         log(f"Finished after {LATEST_POST}, not posting.")
