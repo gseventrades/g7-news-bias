@@ -116,10 +116,32 @@ MARKET_HOLIDAYS = {
 }
 
 
+# Days NQ futures do NOT trade during the US day (CME equity day session closed).
+# On every other stock holiday (Thanksgiving, MLK, Memorial Day...) NQ still trades a
+# short session until about 1:00pm ET, so the bias still goes out.
+FUTURES_CLOSED = {"2026-01-01", "2026-04-03", "2026-12-25", "2027-01-01", "2027-03-26", "2027-12-24"}
+# Stock-market half days (close 1:00pm ET).
+EARLY_CLOSE = {"2026-11-27", "2026-12-24", "2027-11-26"}
+
+
 def is_holiday(day, calendar=None):
     # Only the official stock-market list: the economic calendar also flags bank
     # holidays like Veterans Day, when stocks still trade.
     return str(day) in MARKET_HOLIDAYS
+
+
+def futures_closed(day):
+    return str(day) in FUTURES_CLOSED
+
+
+def session_note(day):
+    """A line for the post on holiday and half-day sessions ('' on normal days)."""
+    if is_holiday(day):
+        return ("⚠️ **US stock market closed today.** NQ futures trade a short session until about "
+                "1:00pm ET / 10:00am PT. Expect thin volume.")
+    if str(day) in EARLY_CLOSE:
+        return "⚠️ **Half day:** the market closes early at 1:00pm ET / 10:00am PT."
+    return ""
 
 
 def _at(now, hhmm):
@@ -1033,8 +1055,8 @@ def score_today():
     if dt.datetime.now(ET_TZ).weekday() >= 5:
         return
     today = str(dt.datetime.now(ET_TZ).date())
-    if is_holiday(today):
-        log("Holiday, nothing to score.")
+    if futures_closed(today):
+        log("NQ futures closed today, nothing to score.")
         return
     rows = load_scores()
     row = next((r for r in rows if r["date"] == today), None)
@@ -1170,12 +1192,12 @@ def main():
     today_et = dt.datetime.now(ET_TZ).date()
     markets, movers, numbers_line = fetch_markets()
     calendar = fetch_calendar(today_et)
-    if is_holiday(today_et, calendar):
-        log("US market holiday, posting a short note.")
+    if futures_closed(today_et):
+        log("NQ futures closed today, posting a short note.")
         sleep_until(post_at)
         post_discord({"title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
-                      "description": "🏖️ **US stock market holiday today.** No bias. Futures trade thin "
-                                     "or not at all. See you next session.",
+                      "description": "🏖️ **Market closed today.** No bias. NQ futures are closed for the holiday. "
+                                     "See you next session.",
                       "color": COLORS["NEUTRAL"], "footer": {"text": "G7 News Bias"}})
         if os.environ.get("FORCE") != "1":
             mark_posted(now_pt.date())
@@ -1211,6 +1233,10 @@ def main():
                               + (f": {h['summary']}" if h['summary'] else "") for h in headlines]),
     )
     dtype, lvl, oddsl = day_type(markets, calendar, levels), levels_line(levels), odds_line(today_odds)
+    snote = session_note(today_et)
+    if snote:
+        dtype = snote + "\n" + dtype
+        payload += "\n\nSESSION NOTE: " + snote.replace("*", "")
     callsl = calls_section(today_calls)
     try:
         note = consensus(payload, deadline)
