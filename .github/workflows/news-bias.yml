@@ -2,17 +2,21 @@ name: G7 News Bias
 
 on:
   schedule:
-    # Morning post at 6:00am Pacific on weekdays (never later than 6:20).
-    # GitHub wakes it twice (5:15 and 5:35am Pacific) in case one wake-up is late
-    # or skipped; the first posts, the second sees "posted today" and exits.
-    # Each time is listed for both daylight-saving seasons; the wrong season's
-    # wake-ups exit straight away.
-    - cron: "15 12 * * 1-5"   # summer (PDT) 5:15am
-    - cron: "35 12 * * 1-5"   # summer (PDT) 5:35am
-    - cron: "15 13 * * 1-5"   # winter (PST) 5:15am
-    - cron: "35 13 * * 1-5"   # winter (PST) 5:35am
-    # Scorecard after the 4pm ET close (scores the day; posts the weekly card on Fridays)
-    - cron: "30 21 * * 1-5"
+    # Morning post at 6:15am Pacific sharp on weekdays (never later than 6:30).
+    # GitHub often starts scheduled runs late, so it wakes the bot early (5:30 and 5:47am
+    # Pacific); the bot waits, gathers the news from 6:00 and posts at 6:15. The second
+    # wake-up sees "posted today" and exits. Each time is listed for both daylight-saving
+    # seasons; the wrong season's wake-ups exit straight away.
+    - cron: "30 12 * * 1-5"   # summer (PDT) 5:30am
+    - cron: "47 12 * * 1-5"   # summer (PDT) 5:47am
+    - cron: "30 13 * * 1-5"   # winter (PST) 5:30am
+    - cron: "47 13 * * 1-5"   # winter (PST) 5:47am
+    # Results post at 2:15pm Pacific sharp (afternoon runs start up to ~50 min late,
+    # so it wakes at 12:50 and 1:20pm Pacific and waits).
+    - cron: "50 19 * * 1-5"   # summer (PDT) 12:50pm
+    - cron: "20 20 * * 1-5"   # summer (PDT) 1:20pm
+    - cron: "50 20 * * 1-5"   # winter (PST) 12:50pm
+    - cron: "20 21 * * 1-5"   # winter (PST) 1:20pm
   workflow_dispatch:            # "Run workflow" button
     inputs:
       mode:
@@ -54,7 +58,7 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           SCHEDULE: ${{ github.event.schedule }}
-          MODE: ${{ github.event.schedule == '30 21 * * 1-5' && 'score' || inputs.mode || 'morning' }}
+          MODE: ${{ (github.event.schedule == '50 19 * * 1-5' || github.event.schedule == '20 20 * * 1-5' || github.event.schedule == '50 20 * * 1-5' || github.event.schedule == '20 21 * * 1-5') && 'score' || inputs.mode || 'morning' }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           DRY_RUN: ${{ inputs.mode == 'dryrun' && '1' || '0' }}
           BT_START: ${{ inputs.bt_start }}
@@ -71,6 +75,7 @@ jobs:
         run: |
           [ -f scorecard.csv ] && git add scorecard.csv
           [ -f last_post.txt ] && git add last_post.txt
+          [ -f last_score.txt ] && git add last_score.txt
           git add backtest/
           if [ -n "$(git status --porcelain)" ]; then
             git config user.name "g7-news-bias"
