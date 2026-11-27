@@ -201,35 +201,49 @@ def quote(symbol):
     meta = d["meta"]
     bars = [(t, c) for t, c in zip(d.get("timestamp") or [], d["indicators"]["quote"][0]["close"]) if c is not None]
     last = bars[-1][1] if bars else meta.get("regularMarketPrice")
-    # Around holidays Yahoo's bars can stop updating while the live price keeps going:
-    # use the live price when it is newer than the last bar.
-    live, live_t = meta.get("regularMarketPrice"), meta.get("regularMarketTime") or 0
-    if live and bars and live_t > bars[-1][0] + 1800:
-        last = live
     prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-    return last, prev
+    note = ""
+    live, live_t = meta.get("regularMarketPrice"), meta.get("regularMarketTime") or 0
+    if bars:
+        now = time.time()
+        last_bar_t = bars[-1][0]
+        day = dt.datetime.fromtimestamp(last_bar_t, ET_TZ).strftime("%a")
+        # Around holidays Yahoo's bars can stop updating while the live price keeps going.
+        if live and live_t > last_bar_t + 1800:
+            last, prev = live, bars[-1][1]           # live price, change since the last bar
+            if now - last_bar_t > STALE_SEC:
+                note = f"since {day}"
+        elif now - last_bar_t > STALE_SEC:
+            note = day                                 # nothing newer: this is that day's move
+    return last, prev, note
+
+
+STALE_SEC = 20 * 3600   # a normal morning's newest data is under ~17 hours old
 
 
 def fetch_markets():
     out, lines = {}, []
     for sym, label, kind in MARKETS:
         try:
-            last, prev = quote(sym)
+            last, prev, note = quote(sym)
             chg = (last - prev) / prev * 100
             out[label] = {"last": round(last, 2), "prev": round(prev, 2), "chg_pct": round(chg, 2)}
+            tag = f" {note}" if note else ""
+            if note:
+                out[label]["as_of"] = note
             if kind == "yield":
-                lines.append(f"{label} {last:.2f}% ({(last - prev) * 100:+.0f}bp)")
+                lines.append(f"{label} {last:.2f}% ({(last - prev) * 100:+.0f}bp{tag})")
             elif kind == "lvl":
-                lines.append(f"{label} {last:.1f} ({chg:+.1f}%)")
+                lines.append(f"{label} {last:.1f} ({chg:+.1f}%{tag})")
             else:
-                lines.append(f"{label} {chg:+.2f}%")
+                lines.append(f"{label} {chg:+.2f}%" + (f" ({note})" if note else ""))
         except Exception as e:
             log("quote failed", sym, e)
     movers = {}
     for sym in MEGACAPS:
         try:
-            last, prev = quote(sym)
-            movers[sym] = round((last - prev) / prev * 100, 2)
+            last, prev, note = quote(sym)
+            movers[sym + (f" ({note})" if note else "")] = round((last - prev) / prev * 100, 2)
         except Exception as e:
             log("quote failed", sym, e)
     return out, movers, " · ".join(lines[:4])
@@ -273,8 +287,49 @@ def _nq_levels():
         return {}
     y = days[keys[-1]]
     last5 = [(days[k]["hi"] - days[k]["lo"]) / days[k]["cl"] * 100 for k in keys[-5:]]
-    return {"pdh": y["hi"], "pdl": y["lo"], "pdc": y["cl"], "onh": on_hi, "onl": on_lo,
-            "avg5_range_pct": round(sum(last5) / len(last5), 2), "sessions_used": len(last5)}
+    tv_start = None
+    if on_hi is None:
+        # Yahoo sometimes drops the overnight bars (e.g. after Thanksgiving): use TradingView's
+        # current-session high/low instead. Its session starts at the last 6pm ET open.
+        tv = tv_session()
+        if tv:
+            on_hi, on_lo, tv_start = tv
+            log(f"overnight from TradingView: {on_hi} / {on_lo} (session since {tv_start:%a %H:%M} ET)")
+    out = {"pdh": y["hi"], "pdl": y["lo"], "pdc": y["cl"], "onh": on_hi, "onl": on_lo,
+           "avg5_range_pct": round(sum(last5) / len(last5), 2), "sessions_used": len(last5)}
+    if on_hi is not None and tv_start and tv_start < on_start - dt.timedelta(hours=1):
+        # The session began before last night (holiday merged in): show it, but name its start.
+        out["on_since"] = tv_start.strftime("%a %-I%p").replace("PM", "pm").replace("AM", "am")
+    # After a holiday the data can be missing the last session: then "yesterday" is really
+    # an older day, so say which one instead of calling it yesterday.
+    if keys[-1] != prev_session(today):
+        out["y_day"] = keys[-1].strftime("%A")
+    return out
+
+
+def tv_session():
+    """(high, low, session start) of NQ's current CME session from TradingView's public
+    scanner, or None. Backup for when Yahoo is missing the overnight bars."""
+    try:
+        body = json.dumps({"symbols": {"tickers": ["CME_MINI:NQ1!"]},
+                           "columns": ["high", "low", "time"]}).encode()
+        req = urllib.request.Request("https://scanner.tradingview.com/futures/scan", data=body,
+                                     headers={"content-type": "application/json", **UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            hi, lo, t = json.loads(r.read())["data"][0]["d"]
+        if hi and lo and t and hi >= lo:
+            return float(hi), float(lo), dt.datetime.fromtimestamp(t, ET_TZ)
+    except Exception as e:
+        log("TradingView session failed", e)
+    return None
+
+
+def prev_session(day):
+    """The previous day NQ traded a day session (skips weekends and full futures closures)."""
+    d = day - dt.timedelta(days=1)
+    while d.weekday() >= 5 or futures_closed(d):
+        d -= dt.timedelta(days=1)
+    return d
 
 
 def fetch_calendar(today_et):
@@ -536,7 +591,8 @@ def odds(levels, price):
         gap = (price - pc) / pc * 100
         out["gap_pct"] = round(gap, 2)
         out["gap_fill_pct"] = next(p for lim, p in GAP_FILL if abs(gap) < lim)
-    if onh and onl and onh > onl:
+    # The overnight odds/calls only apply to a normal overnight (not one with a holiday merged in).
+    if onh and onl and onh > onl and not levels.get("on_since"):
         pos = (price - onl) / (onh - onl)
         if 0 <= pos <= 1:   # the stats only cover prices inside the overnight range
             zone = "top" if pos > 0.67 else ("bottom" if pos < 0.33 else "middle")
@@ -552,18 +608,35 @@ def odds(levels, price):
     return out
 
 
-def odds_line(o):
-    if not o:
-        return ""
+def odds_not_in_calls(o, calls):
+    """The odds the level calls don't already cover, so no number is shown twice
+    (and the gap-fill odds never sit next to the gap call with a different number)."""
+    kinds = {c["kind"] for c in calls or []}
+    o = dict(o or {})
+    if kinds & {"touch", "no_touch"}:
+        o.pop("gap_fill_pct", None)
+    if "above" in kinds:
+        o.pop("on_high_break_pct", None)
+    if "below" in kinds:
+        o.pop("on_low_break_pct", None)
+    if kinds & {"close_above", "close_below", "not_both"}:
+        o.pop("vs_yesterday", None)
+    return o
+
+
+def odds_line(o, calls=None):
+    o = odds_not_in_calls(o, calls)
     bits = []
     if "gap_fill_pct" in o:
         bits.append(f"Gap fill {o['gap_fill_pct']}% (gap {o['gap_pct']:+.2f}%)")
     if "on_high_break_pct" in o:
-        bits.append(f"Break ON-High {o['on_high_break_pct']}% · ON-Low {o['on_low_break_pct']}%")
+        bits.append(f"Break ON-High {o['on_high_break_pct']}%")
+    if "on_low_break_pct" in o:
+        bits.append(f"Break ON-Low {o['on_low_break_pct']}%")
     if "vs_yesterday" in o:
         v = o["vs_yesterday"]
         bits.append(v[0].upper() + v[1:])
-    return "**Odds today:** " + " · ".join(bits)
+    return "**More odds:** " + " · ".join(bits) if bits else ""
 
 
 # ── high-probability level calls ────────────────────────────────────────────
@@ -575,16 +648,17 @@ def level_calls(levels, price):
     pc, ph, pl = levels.get("pdc"), levels.get("pdh"), levels.get("pdl")
     onh, onl = levels.get("onh"), levels.get("onl")
     f = lambda v: f"{v:,.2f}"
+    yd = f"{levels['y_day']}'s" if levels.get("y_day") else "yesterday's"
     calls = []
     if pc:
         gap = abs(price - pc) / pc * 100
         if gap < 0.5:
             calls.append({"kind": "touch", "level": pc, "pct": 80,
-                          "text": f"Comes back to yesterday's close {f(pc)}"})
+                          "text": f"Comes back to {yd} close {f(pc)}"})
         elif gap >= 1:
             calls.append({"kind": "no_touch", "level": pc, "pct": 84,
-                          "text": f"Does NOT come back to yesterday's close {f(pc)}"})
-    if onh and onl and onh > onl:
+                          "text": f"Does NOT come back to {yd} close {f(pc)}"})
+    if onh and onl and onh > onl and not levels.get("on_since"):
         pos = (price - onl) / (onh - onl)
         if 0.67 < pos <= 1:
             calls.append({"kind": "above", "level": onh, "pct": 74,
@@ -595,13 +669,13 @@ def level_calls(levels, price):
     if ph and pl:
         if price > ph:
             calls.append({"kind": "close_above", "level": ph, "pct": 76,
-                          "text": f"Closes above yesterday's high {f(ph)}"})
+                          "text": f"Closes above {yd} high {f(ph)}"})
         elif price < pl:
             calls.append({"kind": "close_below", "level": pl, "pct": 70,
-                          "text": f"Closes below yesterday's low {f(pl)}"})
+                          "text": f"Closes below {yd} low {f(pl)}"})
         else:
             calls.append({"kind": "not_both", "level": ph, "level2": pl, "pct": 93,
-                          "text": f"Won't break BOTH yesterday's high {f(ph)} and low {f(pl)}"})
+                          "text": f"Won't break BOTH {yd} high {f(ph)} and low {f(pl)}"})
     return calls
 
 
@@ -625,8 +699,10 @@ def calls_section(calls):
 BIG_EVENT = r"CPI|Non-Farm|NFP|FOMC|Federal Funds|PCE|PPI|Retail Sales|GDP|Powell|Chair"
 
 
-def day_type(markets, calendar, levels):
+def day_type(markets, calendar, levels, day=None):
     why = []
+    # Short sessions (holiday / half day: 9:30am-1pm ET) are ~3.5 of the normal 6.5 hours.
+    short = day is not None and (is_holiday(day) or str(day) in EARLY_CLOSE)
     rng = levels.get("avg5_range_pct")
     if rng:
         why.append(f"last 5 days avg {rng:.1f}%")
@@ -640,6 +716,9 @@ def day_type(markets, calendar, levels):
     if big:
         rng *= 1.1
         why.append(big[0])
+    if short:
+        rng *= (3.5 / 6.5) ** 0.5   # price range grows with roughly the square root of time
+        why.append("short session")
     rng = round(rng, 1)
     px = (markets.get("NQ") or {}).get("last") or levels.get("pdc")
     pts = f" (~{rng / 100 * px:,.0f} pts)" if px else ""
@@ -648,11 +727,16 @@ def day_type(markets, calendar, levels):
 
 
 def levels_line(lv):
-    f = lambda v: f"{v:,.2f}" if v else "?"
     if not lv:
         return ""
-    return (f"Levels: Y-High {f(lv.get('pdh'))} · Y-Low {f(lv.get('pdl'))} · Y-Close {f(lv.get('pdc'))}"
-            f" · ON-High {f(lv.get('onh'))} · ON-Low {f(lv.get('onl'))}")
+    f = lambda v: f"{v:,.2f}"
+    y = f"{lv['y_day'][:3]}-" if lv.get("y_day") else "Y-"
+    parts = [f"{y}{name} {f(lv[k])}" for k, name in (("pdh", "High"), ("pdl", "Low"), ("pdc", "Close")) if lv.get(k)]
+    on = [f"ON-{name} {f(lv[k])}" for k, name in (("onh", "High"), ("onl", "Low")) if lv.get(k)]
+    if on and lv.get("on_since"):
+        on[-1] += f" (since {lv['on_since']} ET)"
+    parts += on
+    return "**Levels:** " + " · ".join(parts) if parts else ""
 
 
 # ── Claude ──────────────────────────────────────────────────────────────────
@@ -965,14 +1049,15 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
             rows.append(f"{dot} {pt} PT / {et} ET  {r['title']}{extra}")
         cal_txt = "\n".join(rows[:10])
 
+    # "News bias" = the overall direction from the news read; the level calls above stand on their own.
     if bias != "NEUTRAL":
-        head = f"**{ICONS[bias]} {LABELS[bias]}**  ·  Confidence: {conf}"
+        head = f"**News bias: {ICONS[bias]} {LABELS[bias]}**  ·  Confidence: {conf}"
     elif lean:
-        head = f"**{ICONS['NEUTRAL']} NO CALL**  ·  leaning {ICONS[lean]} {lean.lower()}"
+        head = f"**News bias: {ICONS['NEUTRAL']} NO CALL**  ·  leaning {ICONS[lean]} {lean.lower()}"
     else:
-        head = f"**{ICONS['NEUTRAL']} NO CALL**"
-    desc = (f"{callsl}\n\n" if callsl else "") + (f"{head}\n"
-            f"{daytype}\n{numbers_line}\n{levels}\n{oddsl}\n\n{body}\n\n**Today's events**\n{cal_txt}")
+        head = f"**News bias: {ICONS['NEUTRAL']} NO CALL**"
+    top = "\n".join(x for x in (head, daytype, numbers_line, levels, oddsl) if x)
+    desc = (f"{callsl}\n\n" if callsl else "") + f"{top}\n\n{body}\n\n**Today's events**\n{cal_txt}"
     return {
         "title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
         "description": desc[:4000],
@@ -1230,7 +1315,7 @@ def main():
         search_note=SEARCH_NOTE,
         markets=json.dumps(markets), movers=json.dumps(movers),
         levels=json.dumps({k: (round(v, 2) if isinstance(v, float) else v) for k, v in levels.items()} or "unavailable"),
-        odds=json.dumps(today_odds or "unavailable"),
+        odds=json.dumps(odds_not_in_calls(today_odds, today_calls) or "none beyond the calls"),
         calls=json.dumps([c["text"] + f" ({c['pct']}%)" for c in today_calls] or "none today"),
         calendar=json.dumps(cal_for_ai),
         earnings=json.dumps(earnings if earnings is not None else "unavailable"),
@@ -1240,11 +1325,17 @@ def main():
                                  if h.get('src') or h.get('sentiment') else "")
                               + (f": {h['summary']}" if h['summary'] else "") for h in headlines]),
     )
-    dtype, lvl, oddsl = day_type(markets, calendar, levels), levels_line(levels), odds_line(today_odds)
+    dtype, lvl, oddsl = day_type(markets, calendar, levels, today_et), levels_line(levels), odds_line(today_odds, today_calls)
     snote = session_note(today_et)
     if snote:
         dtype = snote + "\n" + dtype
         payload += "\n\nSESSION NOTE: " + snote.replace("*", "")
+    if any("as_of" in v for v in markets.values()) or any("(" in k for k in movers):
+        payload += ("\n\nDATA NOTE: numbers marked with a day (e.g. 'Wed') are that day's move because there "
+                    "has been no trading since; 'since Wed' means the change since then. Don't treat them as today's moves.")
+    if levels.get("y_day"):
+        payload += (f"\n\nDATA NOTE: the last full session in the data is {levels['y_day']}, so pdh/pdl/pdc are "
+                    f"{levels['y_day']}'s high/low/close. Call them {levels['y_day']}'s, not yesterday's.")
     callsl = calls_section(today_calls)
     try:
         note = consensus(payload, deadline)
