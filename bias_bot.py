@@ -199,8 +199,13 @@ def quote(symbol):
            "?interval=5m&range=1d&includePrePost=true")
     d = json.loads(get(url))["chart"]["result"][0]
     meta = d["meta"]
-    closes = [c for c in d["indicators"]["quote"][0]["close"] if c is not None]
-    last = closes[-1] if closes else meta.get("regularMarketPrice")
+    bars = [(t, c) for t, c in zip(d.get("timestamp") or [], d["indicators"]["quote"][0]["close"]) if c is not None]
+    last = bars[-1][1] if bars else meta.get("regularMarketPrice")
+    # Around holidays Yahoo's bars can stop updating while the live price keeps going:
+    # use the live price when it is newer than the last bar.
+    live, live_t = meta.get("regularMarketPrice"), meta.get("regularMarketTime") or 0
+    if live and bars and live_t > bars[-1][0] + 1800:
+        last = live
     prev = meta.get("chartPreviousClose") or meta.get("previousClose")
     return last, prev
 
