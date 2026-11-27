@@ -1035,9 +1035,12 @@ def session_ohlc():
                            "?interval=5m&range=1d&includePrePost=true"))["chart"]["result"][0]
         q = d["indicators"]["quote"][0]
         op = hi = lo = cl = None
+        today = dt.datetime.now(ET_TZ).date()
         for t, o, h, l, c in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"]):
-            hm = dt.datetime.fromtimestamp(t, ET_TZ).strftime("%H%M")
-            if not ("0930" <= hm < "1600") or None in (o, h, l, c):
+            ts = dt.datetime.fromtimestamp(t, ET_TZ)
+            hm = ts.strftime("%H%M")
+            # Only today's bars: on holidays Yahoo's "1d" can be the PREVIOUS day.
+            if ts.date() != today or not ("0930" <= hm < "1600") or None in (o, h, l, c):
                 continue
             if op is None:
                 op = o
