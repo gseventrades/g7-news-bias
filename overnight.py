@@ -44,7 +44,7 @@ CONFIDENCE: <Low|Medium|High>
 **After-hours earnings**
 • <who reported and how they reacted, or "Nothing major">
 **Overnight watch**
-• <Asia/Europe/data/events that could move NQ tonight, with ET times when known>
+• <Asia/Europe/data/events that could move NQ tonight; use the exact open times given in the data, never guess times>
 **Why the bias**
 • <reason, short>
 **Overnight game plan**
@@ -55,6 +55,7 @@ NQ now and today's session (ET): {session}
 Markets (last vs prior close): {markets}
 Megacaps after-hours % change vs today's close: {movers}
 Earnings: {earnings}
+Overseas cash-market opens tonight (exact, use these times): {opens}
 US economic calendar before tomorrow's open (Eastern time): {calendar}
 Headlines since late morning, newest first ([topic] title (source, sentiment)): {headlines}
 """
@@ -162,6 +163,25 @@ def earnings_tonight(today_et, nxt):
             out["after_close_today"].append(item)
         elif r.get("date") == str(nxt) and r.get("hour") == "bmo":
             out["before_open_tomorrow"].append(item)
+    return out
+
+
+OPENS = [("Tokyo", "Asia/Tokyo", 9, 0), ("Shanghai", "Asia/Shanghai", 9, 30), ("Hong Kong", "Asia/Hong_Kong", 9, 30),
+         ("Frankfurt", "Europe/Berlin", 9, 0), ("London", "Europe/London", 8, 0)]
+
+
+def market_opens(now_et):
+    """Tonight's overseas cash-market opens, in ET (worked out, so the AI never guesses them)."""
+    from zoneinfo import ZoneInfo
+    out = []
+    start = dt.datetime.combine(now_et.date(), dt.time(18, 0), b.ET_TZ)   # tonight's 6pm ET reopen
+    for name, tz, h, m in OPENS:
+        z = ZoneInfo(tz)
+        t = dt.datetime.combine(start.astimezone(z).date(), dt.time(h, m), z)
+        while t < start or t.weekday() >= 5:
+            t = dt.datetime.combine(t.date() + dt.timedelta(days=1), dt.time(h, m), z)
+        hm = f"{t.astimezone(b.ET_TZ):%-I:%M%p}".lower()
+        out.append(f"{name} {'opened' if t <= now_et else 'opens'} {hm} ET")
     return out
 
 
@@ -319,7 +339,7 @@ def main():
         post_time_et=b._at(now_pt, POST_TIME).astimezone(b.ET_TZ).strftime("%-I:%M%p").lower(),
         search_note=b.SEARCH_NOTE,
         session=json.dumps(sess, default=str), markets=json.dumps(markets), movers=json.dumps(movers),
-        earnings=json.dumps(earnings),
+        earnings=json.dumps(earnings), opens=json.dumps(market_opens(now_et)),
         calendar=json.dumps([{"time_et": r["time"].astimezone(b.ET_TZ).strftime("%H:%M"), "event": r["title"],
                               "impact": r["impact"], "forecast": r["forecast"]} for r in calendar] or "none"),
         headlines=json.dumps([f"[{h['topic']}] {h['title']}"
