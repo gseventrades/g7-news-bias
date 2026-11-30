@@ -859,7 +859,12 @@ def ask_gemini(payload, use_search=True):
     global _SEARCH_REFUSED
     search = use_search and not NO_SEARCH and not _SEARCH_REFUSED
     last = None
+    busy = 0
     for model in GEMINI_MODELS:
+        if busy >= 2 and os.environ.get("GROQ_API_KEY"):
+            # Google is overloaded: hand over to the backup now instead of waiting minutes.
+            log("Gemini overloaded, handing over to the backup AI.")
+            break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         for attempt in range(3):
             text = payload if search else payload.replace(SEARCH_NOTE, "")
@@ -868,7 +873,8 @@ def ask_gemini(payload, use_search=True):
             if search:
                 body["tools"] = [{"google_search": {}}]
             try:
-                res = post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+                res = post_json(url, body, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                                timeout=90 if os.environ.get("GROQ_API_KEY") else 180)
                 parts = ((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
                 out = "".join(p.get("text", "") for p in parts)
                 if out.strip():
@@ -886,6 +892,10 @@ def ask_gemini(payload, use_search=True):
                     search = False
                     _SEARCH_REFUSED = True
                     continue
+                if e.code in (500, 503) and os.environ.get("GROQ_API_KEY"):
+                    busy += 1
+                    log(f"Gemini {model} busy ({e.code}), trying the next model.")
+                    break
                 if e.code in (429, 500, 503):
                     if attempt < 2 and ai_seconds_left() > 15 * (attempt + 1) + 30:
                         log(f"Gemini {model} busy ({e.code}), retrying in {15 * (attempt + 1)}s.")
@@ -899,6 +909,7 @@ def ask_gemini(payload, use_search=True):
                 break
             except Exception as e:
                 last = f"{model}: {e}"
+                busy += 1          # timeouts count as busy too
                 break
     raise RuntimeError(f"Gemini error {last}")
 
