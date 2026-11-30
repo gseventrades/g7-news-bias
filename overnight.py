@@ -360,11 +360,11 @@ def main():
         return
     b.sleep_until(post_at)
     b.post_discord(build(note, now_pt, sess, calendar, rows), ping=False)
-    if os.environ.get("FORCE") == "1":
-        log("Manual run: not saved to the overnight scorecard.")
-        if os.environ.get("DRY_RUN") != "1":
-            save(rows)   # still keep the grading of past nights
+    if os.environ.get("DRY_RUN") == "1":
+        log("Test run: nothing saved.")
         return
+    # A real post (scheduled or started by hand) counts as tonight's: saved and marked,
+    # so a late scheduled wake-up can't post a second time.
     bias, conf = b.parse_bias(note)
     lean = b.parse_lean(note) if bias == "NEUTRAL" else bias
     rows.append({"date": str(today_et), "post_ts": str(int(dt.datetime.now(dt.timezone.utc).timestamp())),
