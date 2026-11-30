@@ -1,0 +1,358 @@
+"""G7 Overnight Bias: a news read for NQ's overnight session, posted at 5:45pm Pacific
+(8:45pm ET, before Nasdaq's 9pm-4am ET overnight stock session) Sunday to Thursday,
+to its own Discord channel. It reuses the morning bot's data and AI parts.
+
+The call: NQ's direction from the post to 4:00am ET (end of the overnight session).
+The next evening's post grades it ("Last night: ...") and keeps overnight_scorecard.csv.
+"""
+import csv
+import datetime as dt
+import json
+import os
+
+import bias_bot as b
+
+POST_TIME = os.environ.get("ON_POST_TIME", "17:45")     # Pacific
+LATEST_POST = os.environ.get("ON_LATEST_POST", "18:15")  # never post after this
+WORK_LEAD_MIN = 15
+MAX_EARLY_MIN = 75      # wake-ups for the other daylight-saving season exit
+END_ET = "04:00"        # the call covers the post -> 4:00am ET
+HERE = os.path.dirname(os.path.abspath(__file__))
+MARKER = os.path.join(HERE, "last_overnight.txt")
+SCORE_FILE = os.path.join(HERE, "overnight_scorecard.csv")
+FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct", "result", "lean_result"]
+
+PROMPT = """You are a futures analyst writing a short evening note for NQ (Nasdaq-100 futures) traders who trade the OVERNIGHT session.
+It is {date}, {post_time} Pacific ({post_time_et} ET). Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
+
+Decide the bias for NQ from now until 4:00am ET: BULLISH, BEARISH or NEUTRAL.
+
+How to weigh it:
+- What moved after today's close: after-hours earnings (megacaps and semis matter most), late headlines, after-hours megacap moves.
+- What comes overnight: Asia (China, Japan) and Europe opens, foreign data and central banks, US data due before tomorrow's open (lower confidence if a big US release is due before 9:30am ET; it often lands after this call ends anyway).
+- Where NQ trades now vs today's session high/low/close and VWAP, and how it has traded since the 6pm ET reopen.
+- Overnight moves are usually small and thin. A clear, fresh catalyst that is not priced in yet is the only reason for Medium. With no such catalyst say NEUTRAL or keep confidence Low. High only for exceptional news. A wrong call costs more than no call.
+Be honest. Never invent numbers or events that are not in the data{search_note}.
+
+Writing rules: this goes to traders. Don't mention backtests or how numbers were worked out. Keep it short.
+
+Reply in EXACTLY this format, plain text with Discord markdown, max 1200 characters, no preamble:
+BIAS: <BULLISH|BEARISH|NEUTRAL>
+CONFIDENCE: <Low|Medium|High>
+**Since the close**
+<2 to 4 lines, most important first, each like: 🟢 <story in under 15 words>: <why it matters for NQ>  (🟢 helps NQ, 🔴 hurts NQ, ⚪ mixed or watch)>
+**After-hours earnings**
+• <who reported and how they reacted, or "Nothing major">
+**Overnight watch**
+• <Asia/Europe/data/events that could move NQ tonight, with ET times when known>
+**Why the bias**
+• <reason, short>
+**Overnight game plan**
+• <one or two practical lines using the real levels, e.g. "holding above VWAP 26,480 keeps it bid; below today's low 26,210 opens downside">
+
+DATA
+NQ now and today's session (ET): {session}
+Markets (last vs prior close): {markets}
+Megacaps after-hours % change vs today's close: {movers}
+Earnings: {earnings}
+US economic calendar before tomorrow's open (Eastern time): {calendar}
+Headlines since late morning, newest first ([topic] title (source, sentiment)): {headlines}
+"""
+
+
+# ── when to run ─────────────────────────────────────────────────────────────
+def next_session(day):
+    """The trading day the overnight leads into (Sunday evening -> Monday)."""
+    d = day + dt.timedelta(days=1)
+    while d.weekday() >= 5 or b.futures_closed(d):
+        d += dt.timedelta(days=1)
+    return d
+
+
+def plan():
+    now = dt.datetime.now(b.POST_TZ)
+    if os.environ.get("FORCE") == "1":
+        return now, now + dt.timedelta(minutes=30)
+    if now.weekday() in (4, 5):                       # Friday / Saturday evening: no overnight
+        return None
+    if b.futures_closed(now.date() + dt.timedelta(days=1)):
+        log("Futures closed tomorrow, no overnight post.")
+        return None
+    if b.posted_today(now.date(), MARKER):
+        log("Overnight bias already posted today.")
+        return None
+    at, deadline = b._at(now, POST_TIME), b._at(now, LATEST_POST)
+    if at - now > dt.timedelta(minutes=MAX_EARLY_MIN):
+        log("Too early (this wake-up is for the other daylight-saving season), exiting.")
+        return None
+    if now > deadline:
+        log("Too late for tonight's post, skipping.")
+        return None
+    return at, deadline
+
+
+def log(*a):
+    b.log("[overnight]", *a)
+
+
+# ── data ────────────────────────────────────────────────────────────────────
+def nq_bars(rng="5d"):
+    d = json.loads(b.get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
+                         f"?interval=5m&range={rng}&includePrePost=true"))["chart"]["result"][0]
+    q = d["indicators"]["quote"][0]
+    out = []
+    for t, o, h, l, c, v in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+        if None not in (o, h, l, c):
+            out.append((dt.datetime.fromtimestamp(t, b.ET_TZ), o, h, l, c, v or 0))
+    return out
+
+
+def session_stats(bars, now_et):
+    """Latest regular session (9:30am-4pm ET) high/low/close/VWAP, plus the evening so far."""
+    days = sorted({t.date() for t, *_ in bars if "0930" <= t.strftime("%H%M") < "1600" and t.date() <= now_et.date()})
+    if not days:
+        return {}
+    day = days[-1]
+    rth = [x for x in bars if x[0].date() == day and "0930" <= x[0].strftime("%H%M") < "1600"]
+    pv = sum((h + l + c) / 3 * v for _, _, h, l, c, v in rth)
+    vol = sum(v for *_, v in rth)
+    out = {"session_day": day.strftime("%A"), "high": max(x[2] for x in rth), "low": min(x[3] for x in rth),
+           "close": rth[-1][4], "vwap": round(pv / vol, 2) if vol else None}
+    reopen = dt.datetime.combine(now_et.date(), dt.time(18, 0), b.ET_TZ)
+    eve = [x for x in bars if reopen <= x[0] <= now_et]
+    if eve:
+        out.update({"since_6pm_high": max(x[2] for x in eve), "since_6pm_low": min(x[3] for x in eve)})
+    last = [x for x in bars if x[0] <= now_et]
+    if last:
+        out["now"] = last[-1][4]
+        out["now_age_min"] = round((now_et - last[-1][0]).total_seconds() / 60)
+    return out
+
+
+def ah_movers():
+    """After-hours % change vs today's regular close for the megacaps."""
+    out = {}
+    for sym in b.MEGACAPS:
+        try:
+            d = json.loads(b.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+                                 "?interval=5m&range=1d&includePrePost=true"))["chart"]["result"][0]
+            closes = [c for c in d["indicators"]["quote"][0]["close"] if c is not None]
+            reg = d["meta"].get("regularMarketPrice")
+            if closes and reg:
+                out[sym] = round((closes[-1] - reg) / reg * 100, 2)
+        except Exception as e:
+            log("after-hours quote failed", sym, e)
+    return out
+
+
+def earnings_tonight(today_et, nxt):
+    if not b.FINNHUB:
+        return "unavailable"
+    try:
+        rows = b.fh("calendar/earnings", **{"from": str(today_et), "to": str(nxt)}).get("earningsCalendar") or []
+    except Exception as e:
+        log("earnings failed", e)
+        return "unavailable"
+    out = {"after_close_today": [], "before_open_tomorrow": []}
+    for r in rows:
+        if (r.get("revenueEstimate") or 0) < 3e9:
+            continue
+        item = f"{r.get('symbol')} (rev est ${r['revenueEstimate'] / 1e9:.1f}B)"
+        if r.get("date") == str(today_et) and r.get("hour") == "amc":
+            out["after_close_today"].append(item)
+        elif r.get("date") == str(nxt) and r.get("hour") == "bmo":
+            out["before_open_tomorrow"].append(item)
+    return out
+
+
+# ── scorecard ───────────────────────────────────────────────────────────────
+def load():
+    try:
+        with open(SCORE_FILE, newline="") as f:
+            return list(csv.DictReader(f))
+    except OSError:
+        return []
+
+
+def save(rows):
+    with open(SCORE_FILE, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in FIELDS})
+
+
+def grade_open_rows(rows, bars):
+    """Fill in the result of past calls whose 4am ET end has passed."""
+    now = dt.datetime.now(b.ET_TZ)
+    for r in rows:
+        if r.get("result") or not r.get("post_ts"):
+            continue
+        start_t = dt.datetime.fromtimestamp(int(r["post_ts"]), b.ET_TZ)
+        end_t = dt.datetime.combine(start_t.date() + dt.timedelta(days=1), dt.time(4, 0), b.ET_TZ)
+        if now < end_t:
+            continue
+        at_end = [x for x in bars if end_t - dt.timedelta(minutes=30) <= x[0] < end_t]
+        at_start = [x for x in bars if start_t - dt.timedelta(minutes=30) <= x[0] <= start_t]
+        start = at_start[-1][4] if at_start else (float(r["start"]) if r.get("start") else None)
+        if not at_end or not start:
+            if now - end_t > dt.timedelta(days=3):
+                r["result"] = "nodata"
+            continue
+        end = at_end[-1][4]
+        r["start"] = f"{start:.2f}"
+        move = (end - start) / start * 100
+        r["end"], r["move_pct"] = f"{end:.2f}", f"{move:.2f}"
+        up = end > start
+        r["result"] = "skip" if r["bias"] == "NEUTRAL" else ("win" if (r["bias"] == "BULLISH") == up else "loss")
+        if r.get("lean"):
+            r["lean_result"] = "win" if (r["lean"] == "BULLISH") == up else "loss"
+    return rows
+
+
+def record(rows):
+    called = [r for r in rows if r.get("result") in ("win", "loss")]
+    leans = [r for r in rows if r.get("lean_result") in ("win", "loss")]
+    if not called and not leans:
+        return "building"
+    w = sum(r["result"] == "win" for r in called)
+    lw = sum(r["lean_result"] == "win" for r in leans)
+    parts = []
+    if called:
+        parts.append(f"calls {w}/{len(called)} ({w / len(called):.0%})")
+    if leans:
+        parts.append(f"lean {lw}/{len(leans)} ({lw / len(leans):.0%})")
+    return " · ".join(parts)
+
+
+def last_night_line(rows):
+    done = [r for r in rows if r.get("result") in ("win", "loss", "skip")]
+    if not done:
+        return ""
+    r = done[-1]
+    mv = float(r["move_pct"]) if r.get("move_pct") else None
+    mv_txt = f"NQ {mv:+.2f}% by 4am ET" if mv is not None else "NQ move unavailable"
+    if r["result"] == "skip":
+        lean = f" (lean {r['lean'].lower()} {'✅' if r.get('lean_result') == 'win' else '❌'})" if r.get("lean") else ""
+        verdict = f"⚪ no call{lean}"
+    else:
+        verdict = f"{b.ICONS[r['bias']]} {r['bias'].lower()} {'✅' if r['result'] == 'win' else '❌'}"
+    return f"**Last overnight:** {verdict} · {mv_txt}"
+
+
+# ── post ────────────────────────────────────────────────────────────────────
+def build(note, now_pt, sess, calendar, rows):
+    bias, conf = b.parse_bias(note)
+    lean = b.parse_lean(note)
+    body = "\n".join(l for l in note.splitlines() if not b.re.search(r"\b(BIAS|CONFIDENCE|LEAN):", l, b.re.I)).strip()
+    if bias != "NEUTRAL":
+        head = f"**Overnight bias: {b.ICONS[bias]} {bias}**  ·  Confidence: {conf}"
+    elif lean:
+        head = f"**Overnight bias: ⚪ NO CALL**  ·  leaning {b.ICONS[lean]} {lean.lower()}"
+    else:
+        head = "**Overnight bias: ⚪ NO CALL**"
+    f = lambda v: f"{v:,.2f}"
+    lv = []
+    if sess.get("now"):
+        lv.append(f"NQ now {f(sess['now'])}")
+    if sess.get("high"):
+        day = "Today" if sess["session_day"] == now_pt.strftime("%A") else sess["session_day"]
+        lv.append(f"{day}: High {f(sess['high'])} · Low {f(sess['low'])} · Close {f(sess['close'])}"
+                  + (f" · VWAP {f(sess['vwap'])}" if sess.get("vwap") else ""))
+    if sess.get("since_6pm_high"):
+        lv.append(f"Since 6pm ET: High {f(sess['since_6pm_high'])} · Low {f(sess['since_6pm_low'])}")
+    cal = ""
+    if calendar:
+        hm = lambda t, tz: t.astimezone(tz).strftime("%-I:%M%p").lower()
+        cal = "\n\n**US data before the open**\n" + "\n".join(
+            f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
+            for r in calendar if r["impact"] in ("High", "Medium"))[:900]
+    top = "\n".join(x for x in (last_night_line(rows), head, "*Covers now → 4:00am ET*",
+                                "**Levels:** " + "\n".join(lv) if lv else "") if x)
+    return {
+        "title": f"🌙 NQ Overnight Bias: {now_pt:%a %b %-d}",
+        "description": (f"{top}\n\n{body}{cal}")[:4000],
+        "color": b.COLORS[bias],
+        "footer": {"text": f"G7 Overnight Bias · {record(rows)} · not financial advice"},
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+def main():
+    hook = os.environ.get("DISCORD_OVERNIGHT_WEBHOOK_URL")
+    if os.environ.get("DRY_RUN") != "1":
+        if not hook:
+            log("DISCORD_OVERNIGHT_WEBHOOK_URL is not set, not posting (it must never go to the morning channel).")
+            return
+        os.environ["DISCORD_WEBHOOK_URL"] = hook
+    p = plan()
+    if not p:
+        return
+    post_at, deadline = p
+    b._DEADLINE, b._POST_AT = deadline, post_at
+    b.sleep_until(post_at - dt.timedelta(minutes=WORK_LEAD_MIN))
+    now_pt = dt.datetime.now(b.POST_TZ)
+    now_et = dt.datetime.now(b.ET_TZ)
+    today_et, nxt = now_et.date(), next_session(now_et.date())
+
+    try:
+        bars = nq_bars()
+    except Exception as e:
+        log("NQ bars failed", e)
+        bars = []
+    rows = grade_open_rows(load(), bars)
+    sess = session_stats(bars, now_et)
+    markets, _, _ = b.fetch_markets()
+    if not sess.get("now") or sess.get("now_age_min", 999) > 30:
+        nq = (markets.get("NQ") or {}).get("last")      # live price when Yahoo's bars are stale
+        if nq:
+            sess["now"] = nq
+    movers = ah_movers()
+    calendar = b.fetch_calendar(nxt)
+    calendar = [r for r in calendar or [] if r["time"].astimezone(b.ET_TZ).strftime("%H%M") < "0930"]
+    headlines = b.merge_news(b.finnhub_news(hours=10), b.fetch_headlines(hours=10))
+    earnings = earnings_tonight(today_et, nxt)
+    log(f"news items: {len(headlines)}, session: {sess}, movers: {movers}")
+
+    payload = PROMPT.format(
+        date=now_pt.strftime("%A %B %-d, %Y"), post_time=POST_TIME,
+        post_time_et=b._at(now_pt, POST_TIME).astimezone(b.ET_TZ).strftime("%-I:%M%p").lower(),
+        search_note=b.SEARCH_NOTE,
+        session=json.dumps(sess, default=str), markets=json.dumps(markets), movers=json.dumps(movers),
+        earnings=json.dumps(earnings),
+        calendar=json.dumps([{"time_et": r["time"].astimezone(b.ET_TZ).strftime("%H:%M"), "event": r["title"],
+                              "impact": r["impact"], "forecast": r["forecast"]} for r in calendar] or "none"),
+        headlines=json.dumps([f"[{h['topic']}] {h['title']}"
+                              + (f" ({h.get('src', '')}{', ' + h['sentiment'] if h.get('sentiment') else ''})"
+                                 if h.get('src') or h.get('sentiment') else "")
+                              + (f": {h['summary']}" if h['summary'] else "") for h in headlines]),
+    )
+    if b.session_note(nxt):
+        payload += "\n\nNOTE FOR TOMORROW: " + b.session_note(nxt).replace("*", "")
+    try:
+        note = b.hold_low_conviction(b.consensus(payload, deadline))
+        note = note.replace("No call today", "No call tonight").replace("Trade the levels and odds.", "Trade the levels.")
+    except Exception as e:
+        log("AI failed, no overnight post tonight:", e)
+        return
+    if dt.datetime.now(b.POST_TZ) > deadline:
+        log(f"Finished after {LATEST_POST}, not posting.")
+        return
+    b.sleep_until(post_at)
+    b.post_discord(build(note, now_pt, sess, calendar, rows), ping=False)
+    if os.environ.get("FORCE") == "1":
+        log("Manual run: not saved to the overnight scorecard.")
+        if os.environ.get("DRY_RUN") != "1":
+            save(rows)   # still keep the grading of past nights
+        return
+    bias, conf = b.parse_bias(note)
+    lean = b.parse_lean(note) if bias == "NEUTRAL" else bias
+    rows.append({"date": str(today_et), "post_ts": str(int(dt.datetime.now(dt.timezone.utc).timestamp())),
+                 "bias": bias, "conf": conf, "lean": lean,
+                 "start": f"{sess['now']:.2f}" if sess.get("now") else ""})
+    save(rows)
+    b.mark_posted(now_pt.date(), MARKER)
+
+
+if __name__ == "__main__":
+    main()
