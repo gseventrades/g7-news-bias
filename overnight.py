@@ -51,19 +51,20 @@ Be honest. Never invent numbers or events that are not in the data{search_note}.
 
 Writing rules: this goes to traders. Don't mention backtests or how numbers were worked out. Keep it short.
 
-Reply in EXACTLY this format, plain text with Discord markdown, max 1200 characters, no preamble:
+Reply in EXACTLY this format, plain text with Discord markdown, max 1400 characters, no preamble:
 BIAS: <BULLISH|BEARISH|NEUTRAL>
 CONFIDENCE: <Low|Medium|High>
-**Since the close**
-<2 to 4 lines, most important first, each like: 🟢 <story in under 15 words>: <why it matters for NQ>  (🟢 helps NQ, 🔴 hurts NQ, ⚪ mixed or watch)>
-**After-hours earnings**
-• <who reported and how they reacted, or "Nothing major">
-**Overnight watch**
-• <Asia/Europe/data/events that could move NQ tonight; use the exact open times given in the data, never guess times>
+**Top stories moving markets**
+<3 to 5 lines, most important first: what moved after today's close and what comes overnight (Asia/Europe opens, foreign data, central banks; use the exact open times given in the data, never guess times), each like: 🟢 <story in under 15 words>: <why it matters for NQ, a few words>  (🟢 helps NQ, 🔴 hurts NQ, ⚪ mixed or watch)>
+**Earnings & IPOs**
+• <who reported after the close / reports before tomorrow's open that matters and how they reacted, or "Nothing major">
 **Why the bias**
-• <reason, short>
-**Overnight game plan**
-• <one or two practical lines using the real levels, e.g. "holding above VWAP 26,480 keeps it bid; below today's low 26,210 opens downside">
+• <reason 1, short>
+• <reason 2, short>
+**What would flip it**
+• <one line>
+**Game plan**
+• <one or two practical lines that use the real levels AND tonight's calls, e.g. "near the after-hours high 27,275, breaks it 90%: expect a push above early; bullish while above today's VWAP 27,118">
 
 DATA
 NQ now and the last regular session (ET; session_day names its day, so say "Friday's high" etc., not "today's", when it is not today): {session}
@@ -346,43 +347,41 @@ def last_night_line(rows):
 
 
 # ── post ────────────────────────────────────────────────────────────────────
-def build(note, now_pt, sess, calendar, rows, calls=None):
+def build(note, now_pt, sess, calendar, rows, calls=None, numbers_line=""):
+    """Same layout as the morning News Bias post."""
     bias, conf = b.parse_bias(note)
     lean = b.parse_lean(note)
     body = "\n".join(l for l in note.splitlines() if not b.re.search(r"\b(BIAS|CONFIDENCE|LEAN):", l, b.re.I)).strip()
     if bias != "NEUTRAL":
-        head = f"**Overnight bias: {b.ICONS[bias]} {bias}**  ·  Confidence: {conf}"
+        head = f"**News bias: {b.ICONS[bias]} {b.LABELS[bias]}**  ·  Confidence: {conf}"
     elif lean:
-        head = f"**Overnight bias: ⚪ NO CALL**  ·  leaning {b.ICONS[lean]} {lean.lower()}"
+        head = f"**News bias: {b.ICONS['NEUTRAL']} NO CALL**  ·  leaning {b.ICONS[lean]} {lean.lower()}"
     else:
-        head = "**Overnight bias: ⚪ NO CALL**"
+        head = f"**News bias: {b.ICONS['NEUTRAL']} NO CALL**"
     f = lambda v: f"{v:,.2f}"
     lv = []
-    if sess.get("now"):
-        lv.append(f"NQ now {f(sess['now'])}")
     if sess.get("high"):
-        day = "Today" if sess["session_day"] == now_pt.strftime("%A") else sess["session_day"]
-        lv.append(f"{day}: High {f(sess['high'])} · Low {f(sess['low'])} · Close {f(sess['close'])}"
-                  + (f" · VWAP {f(sess['vwap'])}" if sess.get("vwap") else ""))
+        d = "Today" if sess["session_day"] == now_pt.strftime("%A") else sess["session_day"][:3]
+        lv += [f"{d}-{name} {f(sess[k])}" for k, name in (("high", "High"), ("low", "Low"), ("close", "Close"),
+                                                            ("vwap", "VWAP")) if sess.get(k)]
     if sess.get("ah_high"):
-        lv.append(f"After-hours (1-2pm PT): High {f(sess['ah_high'])} · Low {f(sess['ah_low'])}")
-    if sess.get("since_6pm_high"):
-        lv.append(f"Since 6pm ET: High {f(sess['since_6pm_high'])} · Low {f(sess['since_6pm_low'])}")
-    cal = ""
-    if calendar:
+        lv += [f"AH-High {f(sess['ah_high'])}", f"AH-Low {f(sess['ah_low'])}"]
+    levels = "**Levels:** " + " · ".join(lv) if lv else ""
+    if calendar is None:
+        cal_txt = "Calendar unavailable tonight, check before trading."
+    else:
         hm = lambda t, tz: t.astimezone(tz).strftime("%-I:%M%p").lower()
-        cal = "\n\n**US data before the open**\n" + "\n".join(
-            f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
-            for r in calendar if r["impact"] in ("High", "Medium"))[:900]
-    top = "\n".join(x for x in (head, "*Covers the 3pm PT reopen → 1:00am PT (4:00am ET)*",
-                                "**Levels:** " + "\n".join(lv) if lv else "") if x)
-    lastn = last_night_line(rows)
-    cl = f"🎯 **Tonight's calls** (by 1:00am PT / 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
+        rows_c = [f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
+                  + (f" (fcst {r['forecast']})" if r.get("forecast") else "")
+                  for r in calendar if r["impact"] in ("High", "Medium")]
+        cal_txt = "\n".join(rows_c[:10]) or "No major US data before tomorrow's open."
+    top = "\n".join(x for x in (head, "*Covers the 3pm PT reopen → 1:00am PT (4:00am ET)*", numbers_line, levels) if x)
+    cl = f"🎯 **Tonight's calls** (by 1:00am PT)\n{calls_block(calls)}\n\n" if calls else ""
     return {
-        "title": f"🌙 NQ Overnight Bias: {now_pt:%a %b %-d}",
-        "description": ((f"{lastn}\n\n" if lastn else "") + f"{cl}{top}\n\n{body}{cal}")[:4000],
+        "title": f"NQ After-Hours News Bias: {now_pt:%a %b %-d}",
+        "description": f"{cl}{top}\n\n{body}\n\n**Tonight's events**\n{cal_txt}"[:4000],
         "color": b.COLORS[bias],
-        "footer": {"text": f"G7 Overnight Bias · {record(rows)} · not financial advice"},
+        "footer": {"text": f"G7 After-Hours News Bias · {record(rows)} · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
 
@@ -411,7 +410,7 @@ def main():
         bars = []
     rows = grade_open_rows(load(), bars)
     sess = session_stats(bars, now_et)
-    markets, _, _ = b.fetch_markets()
+    markets, _, numbers_line = b.fetch_markets()
     if not sess.get("now") or sess.get("now_age_min", 999) > 30:
         nq = (markets.get("NQ") or {}).get("last")      # live price when Yahoo's bars are stale
         if nq:
@@ -452,7 +451,7 @@ def main():
         log(f"Finished after {LATEST_POST}, not posting.")
         return
     b.sleep_until(post_at)
-    b.post_discord(build(note, now_pt, sess, calendar, rows, calls), ping=False)
+    b.post_discord(build(note, now_pt, sess, calendar, rows, calls, numbers_line), ping=False)
     if os.environ.get("DRY_RUN") == "1":
         log("Test run: nothing saved.")
         return
@@ -502,7 +501,7 @@ def recap_embed(r, rows, bars):
     else:
         call, verdict = "⚪ No call", "Nothing to grade"
     lines = [f"**Call:** {call}",
-             f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 4:00am ET (**{float(r['move_pct']):+.2f}%**)"]
+             f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 1:00am PT (**{float(r['move_pct']):+.2f}%**)"]
     if night:
         lines.append(f"**Overnight range:** High {f(max(x[2] for x in night))} · Low {f(min(x[3] for x in night))}")
     lines.append(f"**Bias result:** {verdict}")
@@ -514,10 +513,10 @@ def recap_embed(r, rows, bars):
     color = b.COLORS["BULLISH"] if r["result"] == "win" or r.get("lean_result") == "win" else (
         b.COLORS["BEARISH"] if r["result"] == "loss" or r.get("lean_result") == "loss" else b.COLORS["NEUTRAL"])
     return {
-        "title": f"🌙 Overnight Recap: {start_t:%a %b %-d} night",
+        "title": f"📊 After-Hours Results: {start_t:%a %b %-d}",
         "description": "\n".join(lines),
         "color": color,
-        "footer": {"text": "G7 Overnight Bias · graded from the post to the 4:00am ET close · not financial advice"},
+        "footer": {"text": "G7 After-Hours News Bias · graded 3pm PT reopen → 1:00am PT · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
 
