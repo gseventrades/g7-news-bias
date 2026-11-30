@@ -19,6 +19,9 @@ MAX_EARLY_MIN = 75      # wake-ups for the other daylight-saving season exit
 END_ET = "04:00"        # the call covers the post -> 4:00am ET
 HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = os.path.join(HERE, "last_overnight.txt")
+RECAP_MARKER = os.path.join(HERE, "last_overnight_recap.txt")
+RECAP_TIME = os.environ.get("ON_RECAP_TIME", "01:10")   # Pacific: 4:10am ET, just after the 4am ET close
+RECAP_LATEST = "03:30"
 SCORE_FILE = os.path.join(HERE, "overnight_scorecard.csv")
 FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct", "result", "lean_result"]
 
@@ -374,5 +377,98 @@ def main():
     b.mark_posted(now_pt.date(), MARKER)
 
 
+# ── recap (after the 4am ET close) ─────────────────────────────────────────
+def plan_recap():
+    now = dt.datetime.now(b.POST_TZ)
+    if os.environ.get("FORCE") == "1":
+        return now
+    if now.weekday() >= 5:                            # Sat/Sun early morning: no overnight to grade
+        return None
+    if b.posted_today(now.date(), RECAP_MARKER):
+        log("Overnight recap already posted today.")
+        return None
+    at = b._at(now, RECAP_TIME)
+    if at - now > dt.timedelta(minutes=MAX_EARLY_MIN):
+        log("Too early (this wake-up is for the other daylight-saving season), exiting.")
+        return None
+    if now > b._at(now, RECAP_LATEST):
+        log("Too late for the overnight recap, skipping.")
+        return None
+    return at
+
+
+def recap_embed(r, rows, bars):
+    f = lambda v: f"{v:,.2f}"
+    start_t = dt.datetime.fromtimestamp(int(r["post_ts"]), b.ET_TZ)
+    end_t = dt.datetime.combine(start_t.date() + dt.timedelta(days=1), dt.time(4, 0), b.ET_TZ)
+    night = [x for x in bars if start_t <= x[0] < end_t]
+    if r["bias"] != "NEUTRAL":
+        call = f"{b.ICONS[r['bias']]} {r['bias']} ({r.get('conf') or '?'})"
+        verdict = "✅ Right" if r["result"] == "win" else "❌ Wrong"
+    elif r.get("lean"):
+        call = f"⚪ No call · leaning {b.ICONS[r['lean']]} {r['lean'].lower()}"
+        verdict = f"Lean {'✅ right' if r.get('lean_result') == 'win' else '❌ wrong'}"
+    else:
+        call, verdict = "⚪ No call", "Nothing to grade"
+    lines = [f"**Call:** {call}",
+             f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 4:00am ET (**{float(r['move_pct']):+.2f}%**)"]
+    if night:
+        lines.append(f"**Overnight range:** High {f(max(x[2] for x in night))} · Low {f(min(x[3] for x in night))}")
+    lines += [f"**Result:** {verdict}", f"**Record:** {record(rows)}"]
+    color = b.COLORS["BULLISH"] if r["result"] == "win" or r.get("lean_result") == "win" else (
+        b.COLORS["BEARISH"] if r["result"] == "loss" or r.get("lean_result") == "loss" else b.COLORS["NEUTRAL"])
+    return {
+        "title": f"🌙 Overnight Recap: {start_t:%a %b %-d} night",
+        "description": "\n".join(lines),
+        "color": color,
+        "footer": {"text": "G7 Overnight Bias · graded from the post to the 4:00am ET close · not financial advice"},
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+def recap_main():
+    at = plan_recap()
+    if not at:
+        return
+    b._DEADLINE = b._POST_AT = None
+    b.sleep_until(at)
+    try:
+        bars = nq_bars()
+    except Exception as e:
+        log("NQ bars failed", e)
+        bars = []
+    rows = grade_open_rows(load(), bars)
+    now = dt.datetime.now(b.ET_TZ)
+    recent = [r for r in rows if r.get("post_ts")
+              and now - dt.datetime.fromtimestamp(int(r["post_ts"]), b.ET_TZ) < dt.timedelta(hours=14)]
+    posted = False
+    if not recent:
+        log("No overnight call from last night to grade.")
+    elif recent[-1].get("result") not in ("win", "loss", "skip"):
+        log("Last night's call could not be graded yet (no 4am ET price data); a later wake-up will retry.")
+    else:
+        b.post_discord(recap_embed(recent[-1], rows, bars), ping=False)
+        posted = True
+    if os.environ.get("DRY_RUN") == "1":
+        log("Test run: nothing saved.")
+        return
+    save(rows)
+    if posted or not recent:
+        b.mark_posted(dt.datetime.now(b.POST_TZ).date(), RECAP_MARKER)
+
+
+def run():
+    hook = os.environ.get("DISCORD_OVERNIGHT_WEBHOOK_URL")
+    if os.environ.get("DRY_RUN") != "1":
+        if not hook:
+            log("DISCORD_OVERNIGHT_WEBHOOK_URL is not set, not posting (it must never go to the morning channel).")
+            return
+        os.environ["DISCORD_WEBHOOK_URL"] = hook
+    if os.environ.get("MODE", "").startswith("overnight-recap"):
+        recap_main()
+    else:
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    run()
