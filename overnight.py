@@ -23,7 +23,19 @@ RECAP_MARKER = os.path.join(HERE, "last_overnight_recap.txt")
 RECAP_TIME = os.environ.get("ON_RECAP_TIME", "01:10")   # Pacific: 4:10am ET, just after the 4am ET close
 RECAP_LATEST = "03:30"
 SCORE_FILE = os.path.join(HERE, "overnight_scorecard.csv")
-FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct", "result", "lean_result"]
+FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct", "result", "lean_result",
+          "calls", "call_results"]
+
+# Overnight level calls: rules that held 70%+ in BOTH halves of a 2-year test
+# (475 nights, Dec 2024 - Nov 2026, hourly NQ: price at ~9pm ET -> 4:00am ET).
+CALL_RULES = {
+    "eve_high": 85,      # price in the top third of the 6pm-9pm range -> breaks the evening high (87/83)
+    "eve_low": 85,       # bottom third -> breaks the evening low (84/87)
+    "eve_not_both": 76,  # middle third -> won't break BOTH evening high and low (73/80)
+    "touch": 74,         # within 0.25% of the 4pm close -> comes back to it (72/77)
+    "no_touch": 84,      # 0.5%+ away from the 4pm close -> does NOT come back (91/78)
+    "hold_above": 78,    # above the day's high -> still above it at 4am (81/74)
+}
 
 PROMPT = """You are a futures analyst writing a short evening note for NQ (Nasdaq-100 futures) traders who trade the OVERNIGHT session.
 It is {date}, {post_time} Pacific ({post_time_et} ET). Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
@@ -54,7 +66,8 @@ CONFIDENCE: <Low|Medium|High>
 • <one or two practical lines using the real levels, e.g. "holding above VWAP 26,480 keeps it bid; below today's low 26,210 opens downside">
 
 DATA
-NQ now and today's session (ET): {session}
+NQ now and the last regular session (ET; session_day names its day, so say "Friday's high" etc., not "today's", when it is not today): {session}
+Tonight's high-probability level calls (each hit 70%+ in a 2-year test; the game plan must be consistent with them, don't repeat them as a list): {calls}
 Markets (last vs prior close): {markets}
 Megacaps after-hours % change vs today's close: {movers}
 Earnings: {earnings}
@@ -188,6 +201,68 @@ def market_opens(now_et):
     return out
 
 
+def on_calls(sess, price):
+    """Tonight's level calls from the measured rules (no AI involved)."""
+    if not price or not sess.get("close"):
+        return []
+    f = lambda v: f"{v:,.2f}"
+    day = sess.get("day_label") or "today's"
+    calls = []
+    pc = sess["close"]
+    dist = abs(price - pc) / pc * 100
+    if dist < 0.25:
+        calls.append({"kind": "touch", "level": pc, "pct": CALL_RULES["touch"],
+                      "text": f"Comes back to {day} close {f(pc)}"})
+    elif dist >= 0.5:
+        calls.append({"kind": "no_touch", "level": pc, "pct": CALL_RULES["no_touch"],
+                      "text": f"Does NOT come back to {day} close {f(pc)}"})
+    eh, el = sess.get("since_6pm_high"), sess.get("since_6pm_low")
+    if eh and el and eh > el:
+        pos = (price - el) / (eh - el)
+        if pos > 0.67:
+            calls.append({"kind": "eve_high", "level": eh, "pct": CALL_RULES["eve_high"],
+                          "text": f"Breaks the evening high {f(eh)}"})
+        elif pos < 0.33:
+            calls.append({"kind": "eve_low", "level": el, "pct": CALL_RULES["eve_low"],
+                          "text": f"Breaks the evening low {f(el)}"})
+        else:
+            calls.append({"kind": "eve_not_both", "level": eh, "level2": el, "pct": CALL_RULES["eve_not_both"],
+                          "text": f"Won't break BOTH the evening high {f(eh)} and low {f(el)}"})
+    if sess.get("high") and price > sess["high"]:
+        calls.append({"kind": "hold_above", "level": sess["high"], "pct": CALL_RULES["hold_above"],
+                      "text": f"Still above {day} high {f(sess['high'])} at 4am ET"})
+    return calls
+
+
+def grade_on_call(c, hi, lo, end):
+    k, lv = c["kind"], c["level"]
+    if k == "touch":
+        return lo <= lv <= hi
+    if k == "no_touch":
+        return not (lo <= lv <= hi)
+    if k == "eve_high":
+        return hi > lv
+    if k == "eve_low":
+        return lo < lv
+    if k == "eve_not_both":
+        return not (hi > lv and lo < c["level2"])
+    if k == "hold_above":
+        return end > lv
+    return False
+
+
+def calls_block(calls, results=None):
+    if not calls:
+        return ""
+    out = []
+    for i, c in enumerate(calls):
+        mark = ""
+        if results and i < len(results):
+            mark = "✅ " if results[i] == "1" else "❌ "
+        out.append(f"• {mark}{c['text']}" + ("" if results else f": **{c['pct']}%**"))
+    return "\n".join(out)
+
+
 # ── scorecard ───────────────────────────────────────────────────────────────
 def load():
     try:
@@ -230,19 +305,25 @@ def grade_open_rows(rows, bars):
         r["result"] = "skip" if r["bias"] == "NEUTRAL" else ("win" if (r["bias"] == "BULLISH") == up else "loss")
         if r.get("lean"):
             r["lean_result"] = "win" if (r["lean"] == "BULLISH") == up else "loss"
+        calls = json.loads(r["calls"]) if r.get("calls") else []
+        night = [x for x in bars if start_t <= x[0] < end_t]
+        if calls and night:
+            hi, lo = max(x[2] for x in night), min(x[3] for x in night)
+            r["call_results"] = "".join("1" if grade_on_call(c, hi, lo, end) else "0" for c in calls)
     return rows
 
 
 def record(rows):
     called = [r for r in rows if r.get("result") in ("win", "loss")]
     leans = [r for r in rows if r.get("lean_result") in ("win", "loss")]
-    if not called and not leans:
+    if not called and not leans and not any(r.get("call_results") for r in rows):
         return "building"
     w = sum(r["result"] == "win" for r in called)
     lw = sum(r["lean_result"] == "win" for r in leans)
-    parts = []
+    cr = "".join(r.get("call_results") or "" for r in rows)
+    parts = [f"🎯 calls {cr.count('1')}/{len(cr)} ({cr.count('1') / len(cr):.0%})"] if cr else []
     if called:
-        parts.append(f"calls {w}/{len(called)} ({w / len(called):.0%})")
+        parts.append(f"bias {w}/{len(called)} ({w / len(called):.0%})")
     if leans:
         parts.append(f"lean {lw}/{len(leans)} ({lw / len(leans):.0%})")
     return " · ".join(parts)
@@ -260,11 +341,13 @@ def last_night_line(rows):
         verdict = f"⚪ no call{lean}"
     else:
         verdict = f"{b.ICONS[r['bias']]} {r['bias'].lower()} {'✅' if r['result'] == 'win' else '❌'}"
-    return f"**Last overnight:** {verdict} · {mv_txt}"
+    cr = r.get("call_results") or ""
+    calls_txt = f" · 🎯 {cr.count('1')}/{len(cr)} calls" if cr else ""
+    return f"**Last overnight:** {verdict}{calls_txt} · {mv_txt}"
 
 
 # ── post ────────────────────────────────────────────────────────────────────
-def build(note, now_pt, sess, calendar, rows):
+def build(note, now_pt, sess, calendar, rows, calls=None):
     bias, conf = b.parse_bias(note)
     lean = b.parse_lean(note)
     body = "\n".join(l for l in note.splitlines() if not b.re.search(r"\b(BIAS|CONFIDENCE|LEAN):", l, b.re.I)).strip()
@@ -290,11 +373,13 @@ def build(note, now_pt, sess, calendar, rows):
         cal = "\n\n**US data before the open**\n" + "\n".join(
             f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
             for r in calendar if r["impact"] in ("High", "Medium"))[:900]
-    top = "\n".join(x for x in (last_night_line(rows), head, "*Covers now → 4:00am ET*",
+    top = "\n".join(x for x in (head, "*Covers now → 4:00am ET*",
                                 "**Levels:** " + "\n".join(lv) if lv else "") if x)
+    lastn = last_night_line(rows)
+    cl = f"🎯 **Tonight's calls** (by 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
     return {
         "title": f"🌙 NQ Overnight Bias: {now_pt:%a %b %-d}",
-        "description": (f"{top}\n\n{body}{cal}")[:4000],
+        "description": ((f"{lastn}\n\n" if lastn else "") + f"{cl}{top}\n\n{body}{cal}")[:4000],
         "color": b.COLORS[bias],
         "footer": {"text": f"G7 Overnight Bias · {record(rows)} · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -330,12 +415,15 @@ def main():
         nq = (markets.get("NQ") or {}).get("last")      # live price when Yahoo's bars are stale
         if nq:
             sess["now"] = nq
+    if sess.get("session_day"):
+        sess["day_label"] = "today's" if sess["session_day"] == now_et.strftime("%A") else f"{sess['session_day']}'s"
+    calls = on_calls(sess, sess.get("now"))
     movers = ah_movers()
     calendar = b.fetch_calendar(nxt)
     calendar = [r for r in calendar or [] if r["time"].astimezone(b.ET_TZ).strftime("%H%M") < "0930"]
     headlines = b.merge_news(b.finnhub_news(hours=10), b.fetch_headlines(hours=10))
     earnings = earnings_tonight(today_et, nxt)
-    log(f"news items: {len(headlines)}, session: {sess}, movers: {movers}")
+    log(f"news items: {len(headlines)}, session: {sess}, movers: {movers}, calls: {[c['text'] for c in calls]}")
 
     payload = PROMPT.format(
         date=now_pt.strftime("%A %B %-d, %Y"), post_time=POST_TIME,
@@ -343,6 +431,7 @@ def main():
         search_note=b.SEARCH_NOTE,
         session=json.dumps(sess, default=str), markets=json.dumps(markets), movers=json.dumps(movers),
         earnings=json.dumps(earnings), opens=json.dumps(market_opens(now_et)),
+        calls=json.dumps([c["text"] + f" ({c['pct']}%)" for c in calls] or "none tonight"),
         calendar=json.dumps([{"time_et": r["time"].astimezone(b.ET_TZ).strftime("%H:%M"), "event": r["title"],
                               "impact": r["impact"], "forecast": r["forecast"]} for r in calendar] or "none"),
         headlines=json.dumps([f"[{h['topic']}] {h['title']}"
@@ -362,7 +451,7 @@ def main():
         log(f"Finished after {LATEST_POST}, not posting.")
         return
     b.sleep_until(post_at)
-    b.post_discord(build(note, now_pt, sess, calendar, rows), ping=False)
+    b.post_discord(build(note, now_pt, sess, calendar, rows, calls), ping=False)
     if os.environ.get("DRY_RUN") == "1":
         log("Test run: nothing saved.")
         return
@@ -372,7 +461,8 @@ def main():
     lean = b.parse_lean(note) if bias == "NEUTRAL" else bias
     rows.append({"date": str(today_et), "post_ts": str(int(dt.datetime.now(dt.timezone.utc).timestamp())),
                  "bias": bias, "conf": conf, "lean": lean,
-                 "start": f"{sess['now']:.2f}" if sess.get("now") else ""})
+                 "start": f"{sess['now']:.2f}" if sess.get("now") else "",
+                 "calls": json.dumps(calls) if calls else ""})
     save(rows)
     b.mark_posted(now_pt.date(), MARKER)
 
@@ -414,7 +504,12 @@ def recap_embed(r, rows, bars):
              f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 4:00am ET (**{float(r['move_pct']):+.2f}%**)"]
     if night:
         lines.append(f"**Overnight range:** High {f(max(x[2] for x in night))} · Low {f(min(x[3] for x in night))}")
-    lines += [f"**Result:** {verdict}", f"**Record:** {record(rows)}"]
+    lines.append(f"**Bias result:** {verdict}")
+    calls = json.loads(r["calls"]) if r.get("calls") else []
+    cr = r.get("call_results") or ""
+    if calls and cr:
+        lines += ["", f"🎯 **Calls: {cr.count('1')}/{len(cr)} hit**", calls_block(calls, list(cr))]
+    lines += ["", f"**Record:** {record(rows)}"]
     color = b.COLORS["BULLISH"] if r["result"] == "win" or r.get("lean_result") == "win" else (
         b.COLORS["BEARISH"] if r["result"] == "loss" or r.get("lean_result") == "loss" else b.COLORS["NEUTRAL"])
     return {
