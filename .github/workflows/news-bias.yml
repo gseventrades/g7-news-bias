@@ -17,14 +17,14 @@ on:
     - cron: "20 20 * * 1-5"   # summer (PDT) 1:20pm
     - cron: "50 20 * * 1-5"   # winter (PST) 12:50pm
     - cron: "20 21 * * 1-5"   # winter (PST) 1:20pm
-    # Overnight bias at 5:45pm Pacific, Sunday-Thursday evenings (UTC is already the next day).
-    # Wakes at 4:45, 5:05 and 5:25pm Pacific and waits; the wrong season's wake-ups exit.
-    - cron: "45 23 * * 0-4"   # summer (PDT) 4:45pm
-    - cron: "5 0 * * 1-5"     # summer (PDT) 5:05pm
-    - cron: "25 0 * * 1-5"    # summer (PDT) 5:25pm
-    - cron: "45 0 * * 1-5"    # winter (PST) 4:45pm
-    - cron: "5 1 * * 1-5"     # winter (PST) 5:05pm
-    - cron: "25 1 * * 1-5"    # winter (PST) 5:25pm
+    # Overnight bias at 2:45pm Pacific (before the 3pm PT / 6pm ET futures reopen), Sunday-Thursday.
+    # Wakes at 1:45, 2:05 and 2:25pm Pacific and waits; the wrong season's wake-ups exit.
+    - cron: "45 20 * * 0-4"   # summer (PDT) 1:45pm
+    - cron: "5 21 * * 0-4"    # summer (PDT) 2:05pm
+    - cron: "25 21 * * 0-4"   # summer (PDT) 2:25pm
+    - cron: "45 21 * * 0-4"   # winter (PST) 1:45pm
+    - cron: "5 22 * * 0-4"    # winter (PST) 2:05pm
+    - cron: "25 22 * * 0-4"   # winter (PST) 2:25pm
     # Overnight recap at 1:10am Pacific (just after the 4:00am ET close), Monday-Friday.
     - cron: "20 7 * * 1-5"    # summer (PDT) 12:20am
     - cron: "40 7 * * 1-5"    # summer (PDT) 12:40am
@@ -48,7 +48,8 @@ permissions:
   contents: write               # lets the bot save its calls to scorecard.csv
 
 concurrency:
-  group: g7-news-bias
+  # The overnight post (2:45pm PT) runs in its own lane so it never waits behind the 2:15pm results run.
+  group: ${{ (contains(fromJSON('["45 20 * * 0-4", "5 21 * * 0-4", "25 21 * * 0-4", "45 21 * * 0-4", "5 22 * * 0-4", "25 22 * * 0-4"]'), github.event.schedule) || inputs.mode == 'overnight' || inputs.mode == 'overnight-dryrun') && 'g7-overnight' || 'g7-news-bias' }}
   cancel-in-progress: false
 
 jobs:
@@ -72,7 +73,7 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           SCHEDULE: ${{ github.event.schedule }}
-          MODE: ${{ (github.event.schedule == '50 19 * * 1-5' || github.event.schedule == '20 20 * * 1-5' || github.event.schedule == '50 20 * * 1-5' || github.event.schedule == '20 21 * * 1-5') && 'score' || contains(fromJSON('["45 23 * * 0-4", "5 0 * * 1-5", "25 0 * * 1-5", "45 0 * * 1-5", "5 1 * * 1-5", "25 1 * * 1-5"]'), github.event.schedule) && 'overnight' || contains(fromJSON('["20 7 * * 1-5", "40 7 * * 1-5", "20 8 * * 1-5", "40 8 * * 1-5"]'), github.event.schedule) && 'overnight-recap' || inputs.mode || 'morning' }}
+          MODE: ${{ (github.event.schedule == '50 19 * * 1-5' || github.event.schedule == '20 20 * * 1-5' || github.event.schedule == '50 20 * * 1-5' || github.event.schedule == '20 21 * * 1-5') && 'score' || contains(fromJSON('["45 20 * * 0-4", "5 21 * * 0-4", "25 21 * * 0-4", "45 21 * * 0-4", "5 22 * * 0-4", "25 22 * * 0-4"]'), github.event.schedule) && 'overnight' || contains(fromJSON('["20 7 * * 1-5", "40 7 * * 1-5", "20 8 * * 1-5", "40 8 * * 1-5"]'), github.event.schedule) && 'overnight-recap' || inputs.mode || 'morning' }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           DRY_RUN: ${{ (inputs.mode == 'dryrun' || inputs.mode == 'overnight-dryrun') && '1' || '0' }}
           BT_START: ${{ inputs.bt_start }}
