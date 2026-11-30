@@ -29,16 +29,22 @@ FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct",
 # Overnight level calls: rules that held 70%+ in BOTH halves of a 2-year test
 # (581 nights, Jul 2024 - Nov 2026, hourly NQ: price at the 5pm ET close -> 6pm-4am ET night).
 # "After-hours" = the 4-5pm ET hour after the cash close (1-2pm PT).
+# Sharper calls (Nov 30 2026), scaled to how much NQ has been moving at night:
+# avg = average one-way night move (max of high-P, P-low, as % of the 5pm ET price P)
+# over the last 10 weekday nights (Sunday gaps left out).
 CALL_RULES = {
-    "ah_high": 90,       # price in the top third of the after-hours range -> breaks its high (91/88)
-    "ah_low": 88,        # bottom third -> breaks the after-hours low (86/91)
-    "touch": 77,         # within 0.25% of the 4pm close -> comes back to it (75/80)
+    "move": 85,          # reaches P + 0.5*avg OR P - 0.5*avg before 4am ET (82/89, 575 nights)
+    "inside": 77,        # stays inside P +/- 1.5*avg all night (78/77)
+    "ah_high": 90,       # (older, near-price calls; kept for grading old rows)
+    "ah_low": 88,
+    "touch": 77,
 }
+MOVE_K, INSIDE_K = 0.5, 1.5
 # Dropped when the post moved to 2:45pm PT (below 70% from the 5pm ET price):
 # no_touch 67%, hold_above 65%, after-hours middle third "won't break both" 43%.
 
 PROMPT = """You are a futures analyst writing a short evening note for NQ (Nasdaq-100 futures) traders who trade the OVERNIGHT session.
-It is {date}, {post_time} Pacific ({post_time_et} ET), just before NQ futures reopen at 6:00pm ET (3:00pm PT). Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
+It is {date}, {post_time_et} ET, just before NQ futures reopen at 6:00pm ET. Write every time in ET (Eastern), never Pacific. Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
 
 Decide the bias for NQ from the 6pm ET reopen until 4:00am ET: BULLISH, BEARISH or NEUTRAL.
 
@@ -64,7 +70,7 @@ CONFIDENCE: <Low|Medium|High>
 **What would flip it**
 • <one line>
 **Game plan**
-• <one or two practical lines that use the real levels AND tonight's calls, e.g. "near the after-hours high 27,275, breaks it 90%: expect a push above early; bullish while above today's VWAP 27,118">
+• <one or two practical lines that use the real levels AND tonight's calls, e.g. "expect a ~170 pt move either way (reaches 27,260 or 26,910); bullish while above today's VWAP 27,118">
 
 DATA
 NQ now and the last regular session (ET; session_day names its day, so say "Friday's high" etc., not "today's", when it is not today): {session}
@@ -206,28 +212,42 @@ def market_opens(now_et):
     return out
 
 
-def on_calls(sess, price):
-    """Tonight's level calls from the measured rules (no AI involved)."""
-    if not price or not sess.get("close"):
+def night_avg():
+    """Average one-way night move (fraction of price) over the last 10 weekday nights,
+    measured like the backtest: hourly bars, price at the 5pm ET close -> 6pm-4am ET."""
+    d = json.loads(b.get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
+                         "?interval=60m&range=1mo"))["chart"]["result"][0]
+    q = d["indicators"]["quote"][0]
+    bars = [(dt.datetime.fromtimestamp(t, b.ET_TZ), h, l, c)
+            for t, h, l, c in zip(d["timestamp"], q["high"], q["low"], q["close"]) if None not in (h, l, c)]
+    days = sorted({t.date() for t, *_ in bars})
+    exs = []
+    for i, day in enumerate(days[:-1]):
+        if day.weekday() == 6:                     # Sunday: price is Friday's, the gap would inflate it
+            continue
+        pre = [x for x in bars if x[0] < dt.datetime.combine(day, dt.time(18, 0), b.ET_TZ)]
+        night = [x for x in bars if (x[0].date() == day and x[0].hour >= 18)
+                 or (x[0].date() == days[i + 1] and x[0].hour <= 3)]
+        if not pre or len(night) < 8 or pre[-1][0].date() != day:
+            continue
+        p = pre[-1][3]
+        exs.append(max(max(x[1] for x in night) - p, p - min(x[2] for x in night)) / p)
+    exs = exs[-10:]
+    return sum(exs) / len(exs) if len(exs) >= 5 else None
+
+
+def on_calls(sess, price, avg=None):
+    """Tonight's calls from the measured rules (no AI involved)."""
+    if not price or not avg:
         return []
     f = lambda v: f"{v:,.2f}"
-    day = sess.get("day_label") or "today's"
-    calls = []
-    pc = sess["close"]
-    dist = abs(price - pc) / pc * 100
-    if dist < 0.25:
-        calls.append({"kind": "touch", "level": pc, "pct": CALL_RULES["touch"],
-                      "text": f"Comes back to {day} close {f(pc)}"})
-    ah, al = sess.get("ah_high"), sess.get("ah_low")
-    if ah and al and ah > al:
-        pos = (price - al) / (ah - al)
-        if pos > 0.67:
-            calls.append({"kind": "ah_high", "level": ah, "pct": CALL_RULES["ah_high"],
-                          "text": f"Breaks the after-hours high {f(ah)}"})
-        elif pos < 0.33:
-            calls.append({"kind": "ah_low", "level": al, "pct": CALL_RULES["ah_low"],
-                          "text": f"Breaks the after-hours low {f(al)}"})
-    return calls
+    d, w = price * avg * MOVE_K, price * avg * INSIDE_K
+    return [
+        {"kind": "move", "level": round(price + d, 2), "level2": round(price - d, 2), "pct": CALL_RULES["move"],
+         "text": f"Reaches {f(price + d)} or {f(price - d)} (±{d:,.0f} pts from {f(price)})"},
+        {"kind": "inside", "level": round(price + w, 2), "level2": round(price - w, 2), "pct": CALL_RULES["inside"],
+         "text": f"Stays between {f(price - w)} and {f(price + w)} all night (±{w:,.0f} pts)"},
+    ]
 
 
 def grade_on_call(c, hi, lo, end):
@@ -236,6 +256,10 @@ def grade_on_call(c, hi, lo, end):
         return lo <= lv <= hi
     if k == "no_touch":
         return not (lo <= lv <= hi)
+    if k == "move":
+        return hi >= lv or lo <= c["level2"]
+    if k == "inside":
+        return hi < lv and lo > c["level2"]
     if k == "ah_high":
         return hi > lv
     if k == "ah_low":
@@ -366,17 +390,19 @@ def build(note, now_pt, sess, calendar, rows, calls=None, numbers_line=""):
                                                             ("vwap", "VWAP")) if sess.get(k)]
     if sess.get("ah_high"):
         lv += [f"AH-High {f(sess['ah_high'])}", f"AH-Low {f(sess['ah_low'])}"]
+    if sess.get("avg_night_move_pts"):
+        lv.append(f"Avg night move ±{sess['avg_night_move_pts']:,} pts")
     levels = "**Levels:** " + " · ".join(lv) if lv else ""
     if calendar is None:
         cal_txt = "Calendar unavailable tonight, check before trading."
     else:
         hm = lambda t, tz: t.astimezone(tz).strftime("%-I:%M%p").lower()
-        rows_c = [f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
+        rows_c = [f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
                   + (f" (fcst {r['forecast']})" if r.get("forecast") else "")
                   for r in calendar if r["impact"] in ("High", "Medium")]
         cal_txt = "\n".join(rows_c[:10]) or "No major US data before tomorrow's open."
-    top = "\n".join(x for x in (head, "*Covers the 3pm PT reopen → 1:00am PT (4:00am ET)*", numbers_line, levels) if x)
-    cl = f"🎯 **Tonight's calls** (by 1:00am PT)\n{calls_block(calls)}\n\n" if calls else ""
+    top = "\n".join(x for x in (head, "*Covers the 6:00pm ET reopen → 4:00am ET*", numbers_line, levels) if x)
+    cl = f"🎯 **Tonight's calls** (by 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
     return {
         "title": f"NQ After-Hours News Bias: {now_pt:%a %b %-d}",
         "description": f"{cl}{top}\n\n{body}\n\n**Tonight's events**\n{cal_txt}"[:4000],
@@ -417,7 +443,13 @@ def main():
             sess["now"] = nq
     if sess.get("session_day"):
         sess["day_label"] = "today's" if sess["session_day"] == now_et.strftime("%A") else f"{sess['session_day']}'s"
-    calls = on_calls(sess, sess.get("now"))
+    try:
+        avg = night_avg()
+    except Exception as e:
+        log("night average failed", e)
+        avg = None
+    sess["avg_night_move_pts"] = round(sess["now"] * avg) if avg and sess.get("now") else None
+    calls = on_calls(sess, sess.get("now"), avg)
     movers = ah_movers()
     calendar = b.fetch_calendar(nxt)
     calendar = [r for r in calendar or [] if r["time"].astimezone(b.ET_TZ).strftime("%H%M") < "0930"]
@@ -501,7 +533,7 @@ def recap_embed(r, rows, bars):
     else:
         call, verdict = "⚪ No call", "Nothing to grade"
     lines = [f"**Call:** {call}",
-             f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 1:00am PT (**{float(r['move_pct']):+.2f}%**)"]
+             f"**NQ:** {f(float(r['start']))} at the post → {f(float(r['end']))} at 4:00am ET (**{float(r['move_pct']):+.2f}%**)"]
     if night:
         lines.append(f"**Overnight range:** High {f(max(x[2] for x in night))} · Low {f(min(x[3] for x in night))}")
     lines.append(f"**Bias result:** {verdict}")
@@ -516,7 +548,7 @@ def recap_embed(r, rows, bars):
         "title": f"📊 After-Hours Results: {start_t:%a %b %-d}",
         "description": "\n".join(lines),
         "color": color,
-        "footer": {"text": "G7 After-Hours News Bias · graded 3pm PT reopen → 1:00am PT · not financial advice"},
+        "footer": {"text": "G7 After-Hours News Bias · graded 6:00pm ET reopen → 4:00am ET · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
 
