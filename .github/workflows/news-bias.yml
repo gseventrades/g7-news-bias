@@ -25,13 +25,18 @@ on:
     - cron: "45 0 * * 1-5"    # winter (PST) 4:45pm
     - cron: "5 1 * * 1-5"     # winter (PST) 5:05pm
     - cron: "25 1 * * 1-5"    # winter (PST) 5:25pm
+    # Overnight recap at 1:10am Pacific (just after the 4:00am ET close), Monday-Friday.
+    - cron: "20 7 * * 1-5"    # summer (PDT) 12:20am
+    - cron: "40 7 * * 1-5"    # summer (PDT) 12:40am
+    - cron: "20 8 * * 1-5"    # winter (PST) 12:20am
+    - cron: "40 8 * * 1-5"    # winter (PST) 12:40am
   workflow_dispatch:            # "Run workflow" button
     inputs:
       mode:
-        description: "morning = post now, score = grade today + results post, backtest = replay past mornings, dryrun = full morning run that prints the post in the log instead of posting, overnight = post the overnight bias now, overnight-dryrun = overnight run printed in the log"
+        description: "morning = post now, score = grade today + results post, backtest = replay past mornings, dryrun = full morning run that prints the post in the log instead of posting, overnight = post the overnight bias now, overnight-dryrun = overnight run printed in the log, overnight-recap = grade last night + recap post now"
         default: morning
         type: choice
-        options: [morning, score, backtest, dryrun, overnight, overnight-dryrun]
+        options: [morning, score, backtest, dryrun, overnight, overnight-dryrun, overnight-recap]
       bt_start:
         description: "backtest only: first day (YYYY-MM-DD)"
         default: "2026-07-01"
@@ -67,7 +72,7 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           SCHEDULE: ${{ github.event.schedule }}
-          MODE: ${{ (github.event.schedule == '50 19 * * 1-5' || github.event.schedule == '20 20 * * 1-5' || github.event.schedule == '50 20 * * 1-5' || github.event.schedule == '20 21 * * 1-5') && 'score' || contains(fromJSON('["45 23 * * 0-4", "5 0 * * 1-5", "25 0 * * 1-5", "45 0 * * 1-5", "5 1 * * 1-5", "25 1 * * 1-5"]'), github.event.schedule) && 'overnight' || inputs.mode || 'morning' }}
+          MODE: ${{ (github.event.schedule == '50 19 * * 1-5' || github.event.schedule == '20 20 * * 1-5' || github.event.schedule == '50 20 * * 1-5' || github.event.schedule == '20 21 * * 1-5') && 'score' || contains(fromJSON('["45 23 * * 0-4", "5 0 * * 1-5", "25 0 * * 1-5", "45 0 * * 1-5", "5 1 * * 1-5", "25 1 * * 1-5"]'), github.event.schedule) && 'overnight' || contains(fromJSON('["20 7 * * 1-5", "40 7 * * 1-5", "20 8 * * 1-5", "40 8 * * 1-5"]'), github.event.schedule) && 'overnight-recap' || inputs.mode || 'morning' }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           DRY_RUN: ${{ (inputs.mode == 'dryrun' || inputs.mode == 'overnight-dryrun') && '1' || '0' }}
           BT_START: ${{ inputs.bt_start }}
@@ -76,7 +81,7 @@ jobs:
           if [ "$MODE" = "backtest" ]; then
             [ -z "$BT_END" ] && unset BT_END
             python backtest.py
-          elif [ "$MODE" = "overnight" ] || [ "$MODE" = "overnight-dryrun" ]; then
+          elif [ "$MODE" = "overnight" ] || [ "$MODE" = "overnight-dryrun" ] || [ "$MODE" = "overnight-recap" ]; then
             python overnight.py
           else
             python bias_bot.py
@@ -89,6 +94,7 @@ jobs:
           [ -f last_score.txt ] && git add last_score.txt
           [ -f overnight_scorecard.csv ] && git add overnight_scorecard.csv
           [ -f last_overnight.txt ] && git add last_overnight.txt
+          [ -f last_overnight_recap.txt ] && git add last_overnight_recap.txt
           git add backtest/
           if ! git diff --cached --quiet; then
             git config user.name "g7-news-bias"
