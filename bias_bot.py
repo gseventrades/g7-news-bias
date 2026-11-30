@@ -844,7 +844,7 @@ def post_json(url, body, headers, timeout=180):
         raise RuntimeError("out of time before the 6:20 cutoff")
     timeout = min(timeout, max(15, left))
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json", **headers})
+                                 headers={"content-type": "application/json", **UA, **headers})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
@@ -915,6 +915,13 @@ def ask_gemini(payload, use_search=True):
 
 
 def ask_groq(payload):
+    try:
+        return _ask_groq(payload)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Groq HTTP {e.code}: {e.read().decode(errors='ignore')[:200]}")
+
+
+def _ask_groq(payload):
     res = post_json("https://api.groq.com/openai/v1/chat/completions",
                     {"model": GROQ_MODEL, "temperature": 0.7, "max_tokens": 3000,
                      "messages": [{"role": "user", "content": payload.replace(SEARCH_NOTE, "")}]},
