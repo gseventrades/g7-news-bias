@@ -1,5 +1,5 @@
-"""G7 Overnight Bias: a news read for NQ's overnight session, posted at 5:45pm Pacific
-(8:45pm ET, before Nasdaq's 9pm-4am ET overnight stock session) Sunday to Thursday,
+"""G7 Overnight Bias: a news read for NQ's overnight session, posted at 2:45pm Pacific
+(5:45pm ET, just before NQ futures reopen at 6pm ET / 3pm PT) Sunday to Thursday,
 to its own Discord channel. It reuses the morning bot's data and AI parts.
 
 The call: NQ's direction from the post to 4:00am ET (end of the overnight session).
@@ -12,8 +12,8 @@ import os
 
 import bias_bot as b
 
-POST_TIME = os.environ.get("ON_POST_TIME", "17:45")     # Pacific
-LATEST_POST = os.environ.get("ON_LATEST_POST", "18:15")  # never post after this
+POST_TIME = os.environ.get("ON_POST_TIME", "14:45")     # Pacific
+LATEST_POST = os.environ.get("ON_LATEST_POST", "15:10")  # never post after this
 WORK_LEAD_MIN = 15
 MAX_EARLY_MIN = 75      # wake-ups for the other daylight-saving season exit
 END_ET = "04:00"        # the call covers the post -> 4:00am ET
@@ -27,25 +27,25 @@ FIELDS = ["date", "post_ts", "bias", "conf", "lean", "start", "end", "move_pct",
           "calls", "call_results"]
 
 # Overnight level calls: rules that held 70%+ in BOTH halves of a 2-year test
-# (475 nights, Dec 2024 - Nov 2026, hourly NQ: price at ~9pm ET -> 4:00am ET).
+# (581 nights, Jul 2024 - Nov 2026, hourly NQ: price at the 5pm ET close -> 6pm-4am ET night).
+# "After-hours" = the 4-5pm ET hour after the cash close (1-2pm PT).
 CALL_RULES = {
-    "eve_high": 85,      # price in the top third of the 6pm-9pm range -> breaks the evening high (87/83)
-    "eve_low": 85,       # bottom third -> breaks the evening low (84/87)
-    "eve_not_both": 76,  # middle third -> won't break BOTH evening high and low (73/80)
-    "touch": 74,         # within 0.25% of the 4pm close -> comes back to it (72/77)
-    "no_touch": 84,      # 0.5%+ away from the 4pm close -> does NOT come back (91/78)
-    "hold_above": 78,    # above the day's high -> still above it at 4am (81/74)
+    "ah_high": 90,       # price in the top third of the after-hours range -> breaks its high (91/88)
+    "ah_low": 88,        # bottom third -> breaks the after-hours low (86/91)
+    "touch": 77,         # within 0.25% of the 4pm close -> comes back to it (75/80)
 }
+# Dropped when the post moved to 2:45pm PT (below 70% from the 5pm ET price):
+# no_touch 67%, hold_above 65%, after-hours middle third "won't break both" 43%.
 
 PROMPT = """You are a futures analyst writing a short evening note for NQ (Nasdaq-100 futures) traders who trade the OVERNIGHT session.
-It is {date}, {post_time} Pacific ({post_time_et} ET). Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
+It is {date}, {post_time} Pacific ({post_time_et} ET), just before NQ futures reopen at 6:00pm ET (3:00pm PT). Nasdaq's overnight stock session runs 9:00pm-4:00am ET; NQ futures trade all night.
 
-Decide the bias for NQ from now until 4:00am ET: BULLISH, BEARISH or NEUTRAL.
+Decide the bias for NQ from the 6pm ET reopen until 4:00am ET: BULLISH, BEARISH or NEUTRAL.
 
 How to weigh it:
 - What moved after today's close: after-hours earnings (megacaps and semis matter most), late headlines, after-hours megacap moves.
 - What comes overnight: Asia (China, Japan) and Europe opens, foreign data and central banks, US data due before tomorrow's open (lower confidence if a big US release is due before 9:30am ET; it often lands after this call ends anyway).
-- Where NQ trades now vs today's session high/low/close and VWAP, and how it has traded since the 6pm ET reopen.
+- Where NQ trades now vs today's session high/low/close and VWAP, and how it traded in the after-hours hour after the cash close (4-5pm ET).
 - Overnight moves are usually small and thin. A clear, fresh catalyst that is not priced in yet is the only reason for Medium. With no such catalyst say NEUTRAL or keep confidence Low. High only for exceptional news. A wrong call costs more than no call.
 Be honest. Never invent numbers or events that are not in the data{search_note}.
 
@@ -135,6 +135,10 @@ def session_stats(bars, now_et):
     vol = sum(v for *_, v in rth)
     out = {"session_day": day.strftime("%A"), "high": max(x[2] for x in rth), "low": min(x[3] for x in rth),
            "close": rth[-1][4], "vwap": round(pv / vol, 2) if vol else None}
+    if day == now_et.date():                          # the 4-5pm ET hour after today's cash close
+        ah = [x for x in bars if x[0].date() == day and "1600" <= x[0].strftime("%H%M") < "1700"]
+        if ah:
+            out.update({"ah_high": max(x[2] for x in ah), "ah_low": min(x[3] for x in ah)})
     reopen = dt.datetime.combine(now_et.date(), dt.time(18, 0), b.ET_TZ)
     eve = [x for x in bars if reopen <= x[0] <= now_et]
     if eve:
@@ -213,24 +217,15 @@ def on_calls(sess, price):
     if dist < 0.25:
         calls.append({"kind": "touch", "level": pc, "pct": CALL_RULES["touch"],
                       "text": f"Comes back to {day} close {f(pc)}"})
-    elif dist >= 0.5:
-        calls.append({"kind": "no_touch", "level": pc, "pct": CALL_RULES["no_touch"],
-                      "text": f"Does NOT come back to {day} close {f(pc)}"})
-    eh, el = sess.get("since_6pm_high"), sess.get("since_6pm_low")
-    if eh and el and eh > el:
-        pos = (price - el) / (eh - el)
+    ah, al = sess.get("ah_high"), sess.get("ah_low")
+    if ah and al and ah > al:
+        pos = (price - al) / (ah - al)
         if pos > 0.67:
-            calls.append({"kind": "eve_high", "level": eh, "pct": CALL_RULES["eve_high"],
-                          "text": f"Breaks the evening high {f(eh)}"})
+            calls.append({"kind": "ah_high", "level": ah, "pct": CALL_RULES["ah_high"],
+                          "text": f"Breaks the after-hours high {f(ah)}"})
         elif pos < 0.33:
-            calls.append({"kind": "eve_low", "level": el, "pct": CALL_RULES["eve_low"],
-                          "text": f"Breaks the evening low {f(el)}"})
-        else:
-            calls.append({"kind": "eve_not_both", "level": eh, "level2": el, "pct": CALL_RULES["eve_not_both"],
-                          "text": f"Won't break BOTH the evening high {f(eh)} and low {f(el)}"})
-    if sess.get("high") and price > sess["high"]:
-        calls.append({"kind": "hold_above", "level": sess["high"], "pct": CALL_RULES["hold_above"],
-                      "text": f"Still above {day} high {f(sess['high'])} at 4am ET"})
+            calls.append({"kind": "ah_low", "level": al, "pct": CALL_RULES["ah_low"],
+                          "text": f"Breaks the after-hours low {f(al)}"})
     return calls
 
 
@@ -240,6 +235,10 @@ def grade_on_call(c, hi, lo, end):
         return lo <= lv <= hi
     if k == "no_touch":
         return not (lo <= lv <= hi)
+    if k == "ah_high":
+        return hi > lv
+    if k == "ah_low":
+        return lo < lv
     if k == "eve_high":
         return hi > lv
     if k == "eve_low":
@@ -365,6 +364,8 @@ def build(note, now_pt, sess, calendar, rows, calls=None):
         day = "Today" if sess["session_day"] == now_pt.strftime("%A") else sess["session_day"]
         lv.append(f"{day}: High {f(sess['high'])} · Low {f(sess['low'])} · Close {f(sess['close'])}"
                   + (f" · VWAP {f(sess['vwap'])}" if sess.get("vwap") else ""))
+    if sess.get("ah_high"):
+        lv.append(f"After-hours (1-2pm PT): High {f(sess['ah_high'])} · Low {f(sess['ah_low'])}")
     if sess.get("since_6pm_high"):
         lv.append(f"Since 6pm ET: High {f(sess['since_6pm_high'])} · Low {f(sess['since_6pm_low'])}")
     cal = ""
@@ -373,10 +374,10 @@ def build(note, now_pt, sess, calendar, rows, calls=None):
         cal = "\n\n**US data before the open**\n" + "\n".join(
             f"{'🔴' if r['impact'] == 'High' else '🟠'} {hm(r['time'], b.POST_TZ)} PT / {hm(r['time'], b.ET_TZ)} ET  {r['title']}"
             for r in calendar if r["impact"] in ("High", "Medium"))[:900]
-    top = "\n".join(x for x in (head, "*Covers now → 4:00am ET*",
+    top = "\n".join(x for x in (head, "*Covers the 3pm PT reopen → 1:00am PT (4:00am ET)*",
                                 "**Levels:** " + "\n".join(lv) if lv else "") if x)
     lastn = last_night_line(rows)
-    cl = f"🎯 **Tonight's calls** (by 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
+    cl = f"🎯 **Tonight's calls** (by 1:00am PT / 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
     return {
         "title": f"🌙 NQ Overnight Bias: {now_pt:%a %b %-d}",
         "description": ((f"{lastn}\n\n" if lastn else "") + f"{cl}{top}\n\n{body}{cal}")[:4000],
