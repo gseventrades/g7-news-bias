@@ -1,1 +1,2 @@
 date,post_ts,bias,conf,lean,start,end,move_pct,result,lean_result,calls,call_results
+2026-11-30,1796079339,NEUTRAL,Low,,27085.25,,,,,"[{""kind"": ""move"", ""level"": 27262.01, ""level2"": 26908.49, ""pct"": 85, ""text"": ""Reaches 27,262.01 or 26,908.49 (\u00b1177 pts from 27,085.25)""}, {""kind"": ""inside"", ""level"": 27615.54, ""level2"": 26554.96, ""pct"": 77, ""text"": ""Stays between 26,554.96 and 27,615.54 all night (\u00b1530 pts)""}]",
