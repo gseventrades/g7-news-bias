@@ -15,7 +15,8 @@ import bias_bot as b
 POST_TIME = os.environ.get("ON_POST_TIME", "14:45")     # Pacific
 LATEST_POST = os.environ.get("ON_LATEST_POST", "15:10")  # never post after this
 WORK_LEAD_MIN = 15
-MAX_EARLY_MIN = 75      # wake-ups for the other daylight-saving season exit
+MAX_EARLY_MIN = 75      # recap: wake-ups for the other daylight-saving season exit
+POST_MAX_EARLY_MIN = 125  # 2:45pm post: wake-ups from ~12:47pm PT count (GitHub can start runs an hour+ late)
 END_ET = "04:00"        # the call covers the post -> 4:00am ET
 HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = os.path.join(HERE, "last_overnight.txt")
@@ -106,7 +107,7 @@ def plan():
         log("Overnight bias already posted today.")
         return None
     at, deadline = b._at(now, POST_TIME), b._at(now, LATEST_POST)
-    if at - now > dt.timedelta(minutes=MAX_EARLY_MIN):
+    if at - now > dt.timedelta(minutes=POST_MAX_EARLY_MIN):
         log("Too early (this wake-up is for the other daylight-saving season), exiting.")
         return None
     if now > deadline:
