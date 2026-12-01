@@ -39,7 +39,7 @@ POST_TIME = os.environ.get("POST_TIME", "06:15")
 LATEST_POST = os.environ.get("LATEST_POST", "06:30")   # never post after this
 SCORE_TIME = os.environ.get("SCORE_TIME", "14:15")     # results post (after the 1pm PT close)
 WORK_LEAD_MIN = 15                                       # start gathering 15 min before the post time
-MAX_EARLY_MIN = 75     # a scheduled wake-up more than 75 min early is the other season's, so it exits
+MAX_EARLY_MIN = 135    # wake-ups from ~4:00am Pacific count (GitHub can start runs over an hour late); earlier ones exit
 SCORE_MAX_EARLY_MIN = 100
 MARKER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_post.txt")
 SCORE_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_score.txt")
@@ -163,10 +163,10 @@ def mark_posted(day, path=None):
 
 def plan_run():
     """Returns (post_at, deadline) for today's run, or None to skip.
-    GitHub wakes the bot twice each morning (5:30 and 5:47am Pacific) in case one
-    wake-up is late or skipped. The first one posts; the second sees the
-    'posted today' marker and exits. Wake-ups meant for the other daylight-saving
-    season land over 75 min early or after 6:30 and exit too."""
+    GitHub wakes the bot several times each morning (from ~4:07am Pacific) because
+    scheduled runs can start over an hour late (Dec 1 2026: 5:30 started at 6:37).
+    The first one waits and posts at 6:15; later ones see the 'posted today' marker
+    and exit. Wake-ups over 135 min early or after 6:30 exit too."""
     now = dt.datetime.now(POST_TZ)
     if os.environ.get("FORCE") == "1":
         return now, now + dt.timedelta(minutes=20)
