@@ -7,6 +7,11 @@ on:
     # Pacific); the bot waits, gathers the news from 6:00 and posts at 6:15. The second
     # wake-up sees "posted today" and exits. Each time is listed for both daylight-saving
     # seasons; the wrong season's wake-ups exit straight away.
+    # Dec 1 2026 GitHub started the 5:30am wake-up at 6:37, so it now also wakes from ~4:07am.
+    - cron: "7 11 * * 1-5"    # summer (PDT) 4:07am
+    - cron: "23 11 * * 1-5"   # summer (PDT) 4:23am
+    - cron: "7 12 * * 1-5"    # summer 5:07am / winter (PST) 4:07am
+    - cron: "23 12 * * 1-5"   # summer 5:23am / winter (PST) 4:23am
     - cron: "30 12 * * 1-5"   # summer (PDT) 5:30am
     - cron: "47 12 * * 1-5"   # summer (PDT) 5:47am
     - cron: "30 13 * * 1-5"   # winter (PST) 5:30am
@@ -55,7 +60,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 150         # backtests take ~30-60 min; normal runs finish in minutes
+    timeout-minutes: 180         # backtests take ~30-60 min; normal runs finish in minutes
     steps:
       - uses: actions/checkout@v4
       - name: Get the latest files (another run may have just posted)
