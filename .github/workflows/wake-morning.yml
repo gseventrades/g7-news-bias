@@ -1,0 +1,46 @@
+name: Wake morning bias
+
+# Backup for one morning when GitHub's schedule is running late. Start it by hand the afternoon before:
+# it waits overnight, then starts the morning bias at 4:15am and again at 5:30am Pacific.
+# The bot still waits for 6:15am and never posts twice.
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Morning to cover (YYYY-MM-DD)"
+        required: true
+
+permissions:
+  actions: write
+
+env:
+  TZ: America/Los_Angeles
+  DAY: ${{ inputs.day }}
+
+jobs:
+  # One job can only run 6 hours, so three take turns waiting.
+  evening:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          s=$(( $(date -d "$DAY 00:00" +%s) - 6*3600 - $(date +%s) ))
+          echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+  night:
+    needs: evening
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          s=$(( $(date -d "$DAY 00:00" +%s) - 600 - $(date +%s) ))
+          echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+  morning:
+    needs: night
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for t in 04:15 05:30; do
+            s=$(( $(date -d "$DAY $t" +%s) - $(date +%s) ))
+            echo "waiting $s seconds for $t"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+            gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode=morning -f timed=true -f day="$DAY" || echo "start at $t failed"
+          done
