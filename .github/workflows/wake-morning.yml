@@ -1,43 +1,74 @@
 name: Wake morning bias
 
-# Backup for one morning when GitHub's schedule is running late. Start it by hand the afternoon before:
-# it waits overnight, then starts the morning bias at 4:15am and again at 5:30am Pacific.
-# The bot still waits for 6:15am and never posts twice.
+# Nightly backup, because GitHub's schedule can start the morning bias hours late (missed Dec 22 2026).
+# It starts the afternoon before, waits overnight, then starts the morning bias at 4:15am and again at
+# 5:30am Pacific. The bot still waits for 6:15am and never posts twice.
 on:
+  schedule:
+    # Four tries, Sunday-Thursday afternoon and evening Pacific. The first one does the waiting; one spare
+    # queues behind it, takes over if the first one breaks, and otherwise exits in the morning.
+    - cron: "7 22 * * 0-4"    # 2:07pm winter / 3:07pm summer
+    - cron: "37 23 * * 0-4"   # 3:37pm / 4:37pm
+    - cron: "11 1 * * 1-5"    # 5:11pm / 6:11pm
+    - cron: "41 3 * * 1-5"    # 7:41pm / 8:41pm
   workflow_dispatch:
     inputs:
       day:
-        description: "Morning to cover (YYYY-MM-DD)"
-        required: true
+        description: "Morning to cover (YYYY-MM-DD). Blank = the next one, if started after 2pm Pacific"
+        default: ""
 
 permissions:
   actions: write
 
+concurrency:
+  group: g7-wake-morning
+  cancel-in-progress: false
+
 env:
   TZ: America/Los_Angeles
-  DAY: ${{ inputs.day }}
 
 jobs:
   # One job can only run 6 hours, so three take turns waiting.
   evening:
     runs-on: ubuntu-latest
+    outputs:
+      day: ${{ steps.pick.outputs.day }}
     steps:
-      - run: |
+      - id: pick
+        env:
+          ASKED: ${{ inputs.day }}
+        run: |
+          hm=$(date +%H%M)
+          if [ -n "$ASKED" ]; then day="$ASKED"
+          elif [ "$hm" -ge 1400 ]; then day=$(date -d tomorrow +%F)
+          elif [ "$hm" -lt 0530 ]; then day=$(date +%F)
+          else day=""; fi
+          if [ -n "$day" ] && [ "$(date -d "$day" +%u)" -gt 5 ]; then day=""; fi
+          echo "now $hm, morning to cover: ${day:-none, exiting}"
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+      - if: steps.pick.outputs.day != ''
+        env:
+          DAY: ${{ steps.pick.outputs.day }}
+        run: |
           s=$(( $(date -d "$DAY 00:00" +%s) - 6*3600 - $(date +%s) ))
           echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
   night:
     needs: evening
+    if: needs.evening.outputs.day != ''
     runs-on: ubuntu-latest
     steps:
-      - run: |
+      - env:
+          DAY: ${{ needs.evening.outputs.day }}
+        run: |
           s=$(( $(date -d "$DAY 00:00" +%s) - 600 - $(date +%s) ))
           echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
   morning:
-    needs: night
+    needs: [evening, night]
     runs-on: ubuntu-latest
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
+          DAY: ${{ needs.evening.outputs.day }}
         run: |
           for t in 04:15 05:30; do
             s=$(( $(date -d "$DAY $t" +%s) - $(date +%s) ))
