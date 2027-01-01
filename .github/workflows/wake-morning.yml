@@ -1,8 +1,9 @@
 name: Wake morning bias
 
-# Nightly backup, because GitHub's schedule can start the morning bias hours late (missed Dec 22 2026).
-# It starts the afternoon before, waits overnight, then starts the morning bias at 4:15am and again at
-# 5:30am Pacific. The bot still waits for 6:15am and never posts twice.
+# Nightly timer, because GitHub's schedule can start the bots hours late (missed Dec 22 2026).
+# It starts the afternoon before, waits overnight, then starts the after-hours recap (12:25 and 1:20am)
+# and the morning bias (4:15 and 5:30am Pacific), and hands over to the daytime timer (wake-day.yml).
+# The bots still wait for their own post times and never post twice.
 on:
   schedule:
     # Four tries, Sunday-Thursday afternoon and evening Pacific. The first one does the waiting; one spare
@@ -44,6 +45,7 @@ jobs:
           elif [ "$hm" -lt 0530 ]; then day=$(date +%F)
           else day=""; fi
           if [ -n "$day" ] && [ "$(date -d "$day" +%u)" -gt 5 ]; then day=""; fi
+          if [ -n "$day" ] && [ "$(date +%s)" -ge "$(date -d "$day 05:30" +%s)" ]; then day=""; fi   # already done
           echo "now $hm, morning to cover: ${day:-none, exiting}"
           echo "day=$day" >> "$GITHUB_OUTPUT"
       - if: steps.pick.outputs.day != ''
@@ -70,8 +72,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DAY: ${{ needs.evening.outputs.day }}
         run: |
-          for t in 04:15 05:30; do
+          for x in 00:25=overnight-recap 01:20=overnight-recap 04:15=morning 05:30=morning; do
+            t=${x%%=*}; mode=${x#*=}
             s=$(( $(date -d "$DAY $t" +%s) - $(date +%s) ))
-            echo "waiting $s seconds for $t"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
-            gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode=morning -f timed=true -f day="$DAY" || echo "start at $t failed"
+            echo "waiting $s seconds for $t $mode"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+            gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode="$mode" -f timed=true -f day="$DAY" \
+              || { sleep 30; gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode="$mode" -f timed=true -f day="$DAY"; } \
+              || echo "start at $t failed"
           done
+          gh workflow run wake-day.yml -R "$GITHUB_REPOSITORY" || echo "daytime timer not started (its own schedule is the backup)"

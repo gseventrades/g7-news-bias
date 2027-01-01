@@ -118,6 +118,9 @@ jobs:
             git config user.name "g7-news-bias"
             git config user.email "g7-news-bias@users.noreply.github.com"
             git commit -m "update scorecard / backtest results"
-            git pull --rebase --quiet || true
-            git push
+            for i in 1 2 3 4; do     # another run may be saving at the same moment
+              git pull --rebase --quiet && git push && break
+              sleep 5
+            done
+            git fetch --quiet origin main && git merge-base --is-ancestor HEAD FETCH_HEAD   # red if it did not save
           fi

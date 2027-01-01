@@ -1,0 +1,77 @@
+name: Wake afternoon posts
+
+# Daytime timer for the 2:15pm results and the 2:45pm after-hours bias, because GitHub's schedule can
+# start the bots hours late (no after-hours post from Dec 23 to 31 2026). The night timer
+# (wake-morning.yml) starts this one at 5:30am; the early schedule below is the backup, and covers Sundays.
+# The bots still wait for their own post times and never post twice.
+on:
+  schedule:
+    # Sunday-Friday, very early: these can start up to 9 hours late.
+    - cron: "7 8 * * 0-5"     # 12:07am winter / 1:07am summer
+    - cron: "19 11 * * 0-5"   # 3:19am / 4:19am
+    - cron: "37 14 * * 0-5"   # 6:37am / 7:37am
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: g7-wake-day
+  cancel-in-progress: false
+
+env:
+  TZ: America/Los_Angeles
+
+jobs:
+  # One job can only run 6 hours, so three take turns waiting.
+  early:
+    runs-on: ubuntu-latest
+    outputs:
+      day: ${{ steps.pick.outputs.day }}
+    steps:
+      - id: pick
+        run: |
+          hm=$(date +%H%M); day=$(date +%F)
+          if [ "$hm" -ge 1405 ] || [ "$(date +%u)" -eq 6 ]; then day=""; fi
+          echo "now $hm, day to cover: ${day:-none, exiting}"
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+      - if: steps.pick.outputs.day != ''
+        env:
+          DAY: ${{ steps.pick.outputs.day }}
+        run: |
+          s=$(( $(date -d "$DAY 05:50" +%s) - $(date +%s) ))
+          echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+  midday:
+    needs: early
+    if: needs.early.outputs.day != ''
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          DAY: ${{ needs.early.outputs.day }}
+        run: |
+          s=$(( $(date -d "$DAY 11:35" +%s) - $(date +%s) ))
+          echo "waiting $s seconds"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+  afternoon:
+    needs: [early, midday]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DAY: ${{ needs.early.outputs.day }}
+        run: |
+          dow=$(date -d "$DAY" +%u)          # 1 = Monday ... 7 = Sunday
+          start() {
+            gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode="$1" -f timed=true -f day="$DAY" \
+              || { sleep 30; gh workflow run news-bias.yml -R "$GITHUB_REPOSITORY" -f mode="$1" -f timed=true -f day="$DAY"; } \
+              || echo "start of $1 failed"
+          }
+          for t in 13:00 14:05; do
+            s=$(( $(date -d "$DAY $t" +%s) - $(date +%s) ))
+            echo "waiting $s seconds for $t"; if [ "$s" -gt 0 ]; then sleep "$s"; fi
+            if [ "$dow" -le 5 ]; then start score; fi                          # results: Monday-Friday
+            if [ "$dow" -le 4 ] || [ "$dow" -eq 7 ]; then start overnight; fi  # after-hours: Sunday-Thursday
+          done
+          if [ "$dow" -le 4 ] || [ "$dow" -eq 7 ]; then
+            gh workflow run wake-morning.yml -R "$GITHUB_REPOSITORY" -f day="$(date -d "$DAY + 1 day" +%F)" \
+              || echo "night timer not started (its own schedule is the backup)"
+          fi
