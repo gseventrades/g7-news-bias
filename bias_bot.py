@@ -239,7 +239,7 @@ def quote(symbol):
     if not bars and symbol.endswith("=F"):
         # Yahoo sometimes sends no bars for futures (Dec 31 2026): use its longer history instead.
         live_t = meta.get("regularMarketTime") or 0
-        last, prev = futures_fallback(symbol, last, live_t, prev)
+        last, prev, live_t = futures_fallback(symbol, last, live_t, prev)
         if live_t and time.time() - live_t > STALE_SEC:
             note = dt.datetime.fromtimestamp(live_t, ET_TZ).strftime("%a")      # closed since then: say which day
     if not last or not prev:
@@ -276,7 +276,7 @@ def session_open(now):
 
 
 def futures_fallback(symbol, live, live_t, prev):
-    """(last, prev) for a future from the 5-day history; the live price wins when it is newer."""
+    """(last, prev, time of last) for a future from the 5-day history; the live price wins when it is newer."""
     try:
         bars = []
         for span in ("interval=5m&range=5d", "interval=30m&range=10d"):   # the short bars can be missing for days
@@ -285,15 +285,16 @@ def futures_fallback(symbol, live, live_t, prev):
             bars = close_bars(d)
             if bars:
                 break
-        start = session_open(dt.datetime.now(ET_TZ)).timestamp()
+        newest = max(live_t, bars[-1][0] if bars else 0) or time.time()   # the last day it traded, not a holiday
+        start = session_open(dt.datetime.fromtimestamp(newest, ET_TZ)).timestamp()
         before = [c for t, c in bars if t < start]
         if before:
             prev = before[-1]
         if bars and (not live or bars[-1][0] > live_t):
-            live = bars[-1][1]
+            live_t, live = bars[-1]
     except Exception as e:
         log("longer history failed", symbol, e)
-    return live, prev
+    return live, prev, live_t
 
 
 TV_SYMBOLS = {"NQ=F": "CME_MINI:NQ1!", "ES=F": "CME_MINI:ES1!", "CL=F": "NYMEX:CL1!", "GC=F": "COMEX:GC1!"}
