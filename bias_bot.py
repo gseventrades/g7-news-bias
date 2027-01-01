@@ -238,7 +238,10 @@ def quote(symbol):
     note = ""
     if not bars and symbol.endswith("=F"):
         # Yahoo sometimes sends no bars for futures (Dec 31 2026): use its longer history instead.
-        last, prev = futures_fallback(symbol, last, meta.get("regularMarketTime") or 0, prev)
+        live_t = meta.get("regularMarketTime") or 0
+        last, prev = futures_fallback(symbol, last, live_t, prev)
+        if live_t and time.time() - live_t > STALE_SEC:
+            note = dt.datetime.fromtimestamp(live_t, ET_TZ).strftime("%a")      # closed since then: say which day
     if not last or not prev:
         raise RuntimeError("no price")
     live, live_t = meta.get("regularMarketPrice"), meta.get("regularMarketTime") or 0
@@ -275,9 +278,13 @@ def session_open(now):
 def futures_fallback(symbol, live, live_t, prev):
     """(last, prev) for a future from the 5-day history; the live price wins when it is newer."""
     try:
-        d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
-                           "?interval=15m&range=5d&includePrePost=true"))["chart"]["result"][0]
-        bars = close_bars(d)
+        bars = []
+        for span in ("interval=5m&range=5d", "interval=30m&range=10d"):   # the short bars can be missing for days
+            d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+                               f"?{span}&includePrePost=true"))["chart"]["result"][0]
+            bars = close_bars(d)
+            if bars:
+                break
         start = session_open(dt.datetime.now(ET_TZ)).timestamp()
         before = [c for t, c in bars if t < start]
         if before:

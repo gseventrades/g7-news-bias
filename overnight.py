@@ -122,6 +122,15 @@ def log(*a):
 
 # ── data ────────────────────────────────────────────────────────────────────
 def nq_bars(rng="5d", interval="5m"):
+    """NQ bars from Yahoo. Around holidays its 5-minute history can be empty (Jan 1 2027): then 30-minute bars."""
+    bars = _nq_bars(rng, interval)
+    if not bars and interval == "5m":
+        log("no 5-minute bars, using 30-minute bars")
+        bars = _nq_bars("10d", "30m")
+    return bars
+
+
+def _nq_bars(rng, interval):
     d = json.loads(b.get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
                          f"?interval={interval}&range={rng}&includePrePost=true"))["chart"]["result"][0]
     q = d["indicators"]["quote"][0]
