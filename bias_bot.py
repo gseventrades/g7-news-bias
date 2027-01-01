@@ -97,7 +97,8 @@ def get(url, timeout=20, headers=None, tries=2):
         raise RuntimeError("out of time before the 6:20 cutoff")
     for i in range(tries):
         try:
-            req = urllib.request.Request(url, headers=headers or UA)
+            u = url.replace("//query1.finance.yahoo", "//query2.finance.yahoo") if i else url   # retry on Yahoo's other server
+            req = urllib.request.Request(u, headers=headers or UA)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except Exception:
@@ -107,21 +108,53 @@ def get(url, timeout=20, headers=None, tries=2):
 
 
 # ── timing ──────────────────────────────────────────────────────────────────
-# US stock market full-day holidays (NYSE/Nasdaq). Update once a year.
-MARKET_HOLIDAYS = {
-    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
-    "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
-    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
-    "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
-}
+# US stock market holidays, worked out for every year (no yearly update needed).
+def _easter(y):
+    a, b, c = y % 19, y // 100, y % 100
+    d, e, f = b // 4, b % 4, (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    m = (32 + 2 * e + 2 * i - h - k) % 7
+    n = (a + 11 * h + 22 * m) // 451
+    p = h + m - 7 * n + 114
+    return dt.date(y, p // 31, p % 31 + 1)
 
 
+def _nth(y, month, weekday, n):
+    """n-th weekday of a month (n = -1: the last one)."""
+    if n > 0:
+        d = dt.date(y, month, 1)
+        return d + dt.timedelta(days=(weekday - d.weekday()) % 7 + 7 * (n - 1))
+    d = dt.date(y, month + 1, 1) - dt.timedelta(days=1)
+    return d - dt.timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _observed(d):
+    return d + dt.timedelta(days={5: -1, 6: 1}.get(d.weekday(), 0))
+
+
+def market_days_off(y):
+    """(stock market closed, NQ futures closed, stock market half days) for a year."""
+    ny = dt.date(y, 1, 1)
+    ny = None if ny.weekday() == 5 else _observed(ny)      # a Saturday New Year's Day gets no day off
+    good_friday = _easter(y) - dt.timedelta(days=2)
+    xmas, thanks = _observed(dt.date(y, 12, 25)), _nth(y, 11, 3, 4)
+    closed = {ny, good_friday, xmas} - {None}
+    stocks = closed | {_nth(y, 1, 0, 3), _nth(y, 2, 0, 3), _nth(y, 5, 0, -1), _observed(dt.date(y, 6, 19)),
+                       _observed(dt.date(y, 7, 4)), _nth(y, 9, 0, 1), thanks}
+    half = {thanks + dt.timedelta(days=1)} | {d for d in (dt.date(y, 7, 3), dt.date(y, 12, 24)) if d.weekday() < 4}
+    return stocks, closed, half
+
+
+_OFF = [market_days_off(y) for y in range(2024, 2071)]
+MARKET_HOLIDAYS = {str(d) for off in _OFF for d in off[0]}
 # Days NQ futures do NOT trade during the US day (CME equity day session closed).
 # On every other stock holiday (Thanksgiving, MLK, Memorial Day...) NQ still trades a
 # short session until about 1:00pm ET, so the bias still goes out.
-FUTURES_CLOSED = {"2026-01-01", "2026-04-03", "2026-12-25", "2027-01-01", "2027-03-26", "2027-12-24"}
+FUTURES_CLOSED = {str(d) for off in _OFF for d in off[1]}
 # Stock-market half days (close 1:00pm ET).
-EARLY_CLOSE = {"2026-11-27", "2026-12-24", "2027-11-26"}
+EARLY_CLOSE = {str(d) for off in _OFF for d in off[2]}
 
 
 def is_holiday(day, calendar=None):
@@ -199,10 +232,15 @@ def quote(symbol):
            "?interval=5m&range=1d&includePrePost=true")
     d = json.loads(get(url))["chart"]["result"][0]
     meta = d["meta"]
-    bars = [(t, c) for t, c in zip(d.get("timestamp") or [], d["indicators"]["quote"][0]["close"]) if c is not None]
+    bars = close_bars(d)
     last = bars[-1][1] if bars else meta.get("regularMarketPrice")
     prev = meta.get("chartPreviousClose") or meta.get("previousClose")
     note = ""
+    if not bars and symbol.endswith("=F"):
+        # Yahoo sometimes sends no bars for futures (Dec 31 2026): use its longer history instead.
+        last, prev = futures_fallback(symbol, last, meta.get("regularMarketTime") or 0, prev)
+    if not last or not prev:
+        raise RuntimeError("no price")
     live, live_t = meta.get("regularMarketPrice"), meta.get("regularMarketTime") or 0
     if bars:
         now = time.time()
@@ -218,6 +256,52 @@ def quote(symbol):
     return last, prev, note
 
 
+def close_bars(d):
+    """[(time, close)] from a Yahoo chart reply, [] when it has no bars."""
+    closes = ((d.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    return [(t, c) for t, c in zip(d.get("timestamp") or [], closes) if c is not None]
+
+
+def session_open(now):
+    """Start of NQ's current (or latest) trading day: the last 6pm ET open."""
+    t = now.replace(hour=18, minute=0, second=0, microsecond=0)
+    if t > now:
+        t -= dt.timedelta(days=1)
+    while t.weekday() in (4, 5):          # no Friday or Saturday evening open
+        t -= dt.timedelta(days=1)
+    return t
+
+
+def futures_fallback(symbol, live, live_t, prev):
+    """(last, prev) for a future from the 5-day history; the live price wins when it is newer."""
+    try:
+        d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+                           "?interval=15m&range=5d&includePrePost=true"))["chart"]["result"][0]
+        bars = close_bars(d)
+        start = session_open(dt.datetime.now(ET_TZ)).timestamp()
+        before = [c for t, c in bars if t < start]
+        if before:
+            prev = before[-1]
+        if bars and (not live or bars[-1][0] > live_t):
+            live = bars[-1][1]
+    except Exception as e:
+        log("longer history failed", symbol, e)
+    return live, prev
+
+
+TV_SYMBOLS = {"NQ=F": "CME_MINI:NQ1!", "ES=F": "CME_MINI:ES1!", "CL=F": "NYMEX:CL1!", "GC=F": "COMEX:GC1!"}
+
+
+def tv_quote(symbol):
+    """(last, prev) from TradingView's public scanner: the backup when Yahoo has no price."""
+    body = json.dumps({"symbols": {"tickers": [TV_SYMBOLS[symbol]]}, "columns": ["close", "change"]}).encode()
+    req = urllib.request.Request("https://scanner.tradingview.com/futures/scan", data=body,
+                                 headers={"content-type": "application/json", **UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        last, chg = json.loads(r.read())["data"][0]["d"]
+    return float(last), float(last) / (1 + float(chg) / 100)
+
+
 STALE_SEC = 20 * 3600   # a normal morning's newest data is under ~17 hours old
 
 
@@ -225,7 +309,13 @@ def fetch_markets():
     out, lines = {}, []
     for sym, label, kind in MARKETS:
         try:
-            last, prev, note = quote(sym)
+            try:
+                last, prev, note = quote(sym)
+            except Exception as e:
+                if sym not in TV_SYMBOLS:
+                    raise
+                log("Yahoo quote failed, using TradingView:", sym, e)
+                (last, prev), note = tv_quote(sym), ""
             chg = (last - prev) / prev * 100
             out[label] = {"last": round(last, 2), "prev": round(prev, 2), "chg_pct": round(chg, 2)}
             tag = f" {note}" if note else ""
@@ -929,13 +1019,30 @@ def _ask_groq(payload):
     return res["choices"][0]["message"]["content"]
 
 
-def ask_ai(payload):
+def minutes_to_post():
+    return (_POST_AT - dt.datetime.now(_POST_AT.tzinfo)).total_seconds() / 60 if _POST_AT else 0
+
+
+def ask_gemini_first(payload):
+    """Gemini is often busy for a minute or two around 6am. While the post is still more than
+    7 minutes away, try it again before settling for the backup AI."""
+    for rnd in range(4):
+        try:
+            return ask_gemini(payload)
+        except Exception as e:
+            if rnd == 3 or not os.environ.get("GROQ_API_KEY") or minutes_to_post() < 7:
+                raise
+            log(f"Gemini busy, trying it again in 60s ({minutes_to_post():.0f} min to the post):", str(e)[:120])
+            time.sleep(60)
+
+
+def ask_ai(payload, patient=False):
     """Try each brain that is set up, in order: Claude (paid), Gemini (free), Groq (free)."""
     brains = []
     if os.environ.get("ANTHROPIC_API_KEY"):
         brains.append(("Claude", ask_claude))
     if os.environ.get("GEMINI_API_KEY"):
-        brains.append(("Gemini", ask_gemini))
+        brains.append(("Gemini", ask_gemini_first if patient else ask_gemini))
     if os.environ.get("GROQ_API_KEY"):
         brains.append(("Groq", ask_groq))
     if not brains:
@@ -970,7 +1077,7 @@ def ask_ai_patiently(payload):
     rnd = 0
     while True:
         try:
-            return ask_ai(payload)
+            return ask_ai(payload, patient=rnd == 0)
         except Exception as e:
             rnd += 1
             left = ai_seconds_left()
@@ -1044,6 +1151,30 @@ def parse_lean(note):
     return m.group(1).upper() if m else ""
 
 
+DOTS = "🟢🔴⚪"
+
+
+def tidy(body):
+    """One dot per story line. The backup AI sometimes writes "🟢 Nvidia falls: 🔴 drags tech":
+    the later dot is the one it means, so that one is kept."""
+    out = []
+    for line in body.splitlines():
+        s = line.strip()
+        if s[:1] in DOTS and s and any(ch in DOTS for ch in s[1:]):
+            dot = [ch for ch in s if ch in DOTS][-1]
+            line = f"{dot} " + re.sub(r"\s{2,}", " ", re.sub(f"[{DOTS}]\ufe0f?", "", s)).strip()
+        out.append(line)
+    return "\n".join(out)
+
+
+def fit(head, body, tail, limit=4000):
+    """Discord cuts long posts: shorten the story part so the events at the end always show."""
+    room = limit - len(head) - len(tail)
+    if len(body) > room:
+        body = body[:max(0, room - 2)].rsplit("\n", 1)[0].rstrip() + "\n…"
+    return (head + body + tail)[:limit]
+
+
 def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", oddsl="", callsl=""):
     m = re.search(r"BIAS:\s*(BULLISH|BEARISH|NEUTRAL)", note, re.I)
     bias = m.group(1).upper() if m else "NEUTRAL"
@@ -1075,10 +1206,10 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
     else:
         head = f"**News bias: {ICONS['NEUTRAL']} NO CALL**"
     top = "\n".join(x for x in (head, daytype, numbers_line, levels, oddsl) if x)
-    desc = (f"{callsl}\n\n" if callsl else "") + f"{top}\n\n{body}\n\n**Today's events**\n{cal_txt}"
+    desc = fit((f"{callsl}\n\n" if callsl else "") + f"{top}\n\n", tidy(body), f"\n\n**Today's events**\n{cal_txt}")
     return {
         "title": f"NQ News Bias: {now_pt.strftime('%a %b %-d')}",
-        "description": desc[:4000],
+        "description": desc,
         "color": COLORS[bias],
         "footer": {"text": f"G7 News Bias · {track_record()} · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1087,7 +1218,7 @@ def build_embed(note, numbers_line, calendar, now_pt, daytype="", levels="", odd
 
 def post_discord(embed, ping=False):
     """ping=True adds @everyone (used for the 6am morning post only)."""
-    payload = {"username": "G7 News Bias", "embeds": [embed]}
+    payload = {"username": "G7 News Bias", "avatar_url": "https://gseventrades.com/icon-512.png", "embeds": [embed]}
     if ping:
         payload["content"] = "@everyone"
         payload["allowed_mentions"] = {"parse": ["everyone"]}
@@ -1102,7 +1233,15 @@ def post_discord(embed, ping=False):
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json", **UA},
     )
-    urllib.request.urlopen(req, timeout=30).read()
+    for i in range(4):
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+            break
+        except urllib.error.HTTPError as e:      # Discord refused it, so nothing was posted: safe to retry
+            if i == 3 or e.code not in (429, 500, 502, 503, 504):
+                raise
+            log(f"Discord busy ({e.code}), trying again.")
+            time.sleep(5 * (i + 1))
     log("Posted to Discord.")
 
 
@@ -1136,48 +1275,36 @@ def save_call(today_et, note, calls=None):
     write_scores(rows)
 
 
-def session_ohlc():
-    """Today's NQ regular-session open, high, low, close (9:30am-4:00pm ET) from Yahoo."""
-    try:
-        d = json.loads(get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
-                           "?interval=5m&range=1d&includePrePost=true"))["chart"]["result"][0]
-        q = d["indicators"]["quote"][0]
-        op = hi = lo = cl = None
-        today = dt.datetime.now(ET_TZ).date()
-        for t, o, h, l, c in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"]):
-            ts = dt.datetime.fromtimestamp(t, ET_TZ)
-            hm = ts.strftime("%H%M")
-            # Only today's bars: on holidays Yahoo's "1d" can be the PREVIOUS day.
-            if ts.date() != today or not ("0930" <= hm < "1600") or None in (o, h, l, c):
-                continue
-            if op is None:
-                op = o
-            hi = h if hi is None else max(hi, h)
-            lo = l if lo is None else min(lo, l)
-            cl = c
-        if op:
-            return op, hi, lo, cl
-    except Exception as e:
-        log("yahoo session failed", e)
+def session_ohlc(day=None):
+    """NQ's regular-session open, high, low, close (9:30am-4:00pm ET) on a day, from Yahoo.
+    Asks for several days: after 6pm ET Yahoo's "1 day" is already the next session
+    (that is why Dec 30 and 31 2026 were never graded). The longer history is the backup."""
+    day = day or dt.datetime.now(ET_TZ).date()
+    for interval, rng in (("5m", "5d"), ("30m", "1mo")):
+        try:
+            d = json.loads(get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
+                               f"?interval={interval}&range={rng}&includePrePost=true"))["chart"]["result"][0]
+            q = d["indicators"]["quote"][0]
+            op = hi = lo = cl = None
+            for t, o, h, l, c in zip(d.get("timestamp") or [], q.get("open") or [], q.get("high") or [],
+                                     q.get("low") or [], q.get("close") or []):
+                ts = dt.datetime.fromtimestamp(t, ET_TZ)
+                if ts.date() != day or not ("0930" <= ts.strftime("%H%M") < "1600") or None in (o, h, l, c):
+                    continue
+                if op is None:
+                    op = o
+                hi = h if hi is None else max(hi, h)
+                lo = l if lo is None else min(lo, l)
+                cl = c
+            if op:
+                return op, hi, lo, cl
+        except Exception as e:
+            log("yahoo session failed", interval, e)
     return None, None, None, None
 
 
-def score_today():
-    if dt.datetime.now(ET_TZ).weekday() >= 5:
-        return
-    today = str(dt.datetime.now(ET_TZ).date())
-    if futures_closed(today):
-        log("NQ futures closed today, nothing to score.")
-        return
-    rows = load_scores()
-    row = next((r for r in rows if r["date"] == today), None)
-    if not row:
-        log("No call saved today.")
-        return
-    op, hi, lo, cl = session_ohlc()
-    if not op:
-        log("Could not get today's session prices.")
-        return
+def grade_row(row, op, hi, lo, cl):
+    """Fill in one day's results; returns its calls."""
     up = cl > op
     row["open"], row["close"] = f"{op:.2f}", f"{cl:.2f}"
     row["result"] = "skip" if row["bias"] == "NEUTRAL" else ("win" if up == (row["bias"] == "BULLISH") else "loss")
@@ -1185,10 +1312,51 @@ def score_today():
         row["lean_result"] = "win" if up == (row["lean"] == "BULLISH") else "loss"
     calls = json.loads(row["calls"] or "[]")
     row["call_results"] = "".join("1" if grade_call(c, op, hi, lo, cl) else "0" for c in calls)
+    return calls
+
+
+def catch_up(rows, today):
+    """Grade earlier days whose results run never happened, so the record stays complete."""
+    done = []
+    for r in rows:
+        day = dt.date.fromisoformat(r["date"])
+        if r.get("result") or not dt.timedelta(0) < today - day <= dt.timedelta(days=21) or futures_closed(day):
+            continue
+        op, hi, lo, cl = session_ohlc(day)
+        if op:
+            grade_row(r, op, hi, lo, cl)
+            done.append(r)
+            log(f"Caught up on {day}: calls {r['call_results'] or '-'}, lean {r.get('lean_result') or '-'}")
+    return done
+
+
+def score_today():
+    """Returns True when today is finished (posted, or nothing to post), False to try again later."""
+    day = dt.datetime.now(ET_TZ).date()
+    if day.weekday() >= 5:
+        return True
+    today = str(day)
+    if futures_closed(today):
+        log("NQ futures closed today, nothing to score.")
+        return True
+    rows = load_scores()
+    late = catch_up(rows, day)
+    row = next((r for r in rows if r["date"] == today), None)
+    if late:
+        write_scores(rows)
+    if not row:
+        log("No call saved today.")
+        return True
+    op, hi, lo, cl = session_ohlc(day)
+    if not op:
+        log("Could not get today's session prices. A later wake-up tries again.")
+        return False
+    calls = grade_row(row, op, hi, lo, cl)
     write_scores(rows)
     log(f"Scored {today}: lean {row.get('lean') or 'none'} -> {row.get('lean_result') or '-'}; "
         f"level calls {row['call_results'].count('1')}/{len(calls)}")
-    post_results(row, calls, op, hi, lo, cl, rows)
+    post_results(row, calls, op, hi, lo, cl, rows, late)
+    return True
 
 
 def call_rate(rows):
@@ -1206,7 +1374,7 @@ def lean_rate(rows):
     return f"{w}/{len(done)} ({w / len(done) * 100:.0f}%)"
 
 
-def post_results(row, calls, op, hi, lo, cl, rows):
+def post_results(row, calls, op, hi, lo, cl, rows, late=()):
     """After the close: how today's calls and lean did, plus running totals.
     On Fridays it also shows the week."""
     f = lambda v: f"{v:,.2f}"
@@ -1229,6 +1397,10 @@ def post_results(row, calls, op, hi, lo, cl, rows):
     week = [r for r in rows if r["date"] >= str(now - dt.timedelta(days=now.weekday()))]
     lines += ["", f"**This week:** 🎯 calls {call_rate(week)} · lean {lean_rate(week)}",
               f"**All time:** 🎯 calls {call_rate(rows)} · lean {lean_rate(rows)}"]
+    if late:
+        lines += ["", "*Also graded now (missed earlier):* " + " · ".join(
+            f"{dt.date.fromisoformat(r['date']):%a %b %-d} {r['call_results'].count('1')}/{len(r['call_results'])}"
+            + (f" lean {'✅' if r['lean_result'] == 'win' else '❌'}" if r.get("lean_result") else "") for r in late)]
     if now.weekday() == 4:
         lines += ["", "**Week recap**"]
         for r in week:
@@ -1248,12 +1420,12 @@ def post_scorecard(rows):
                   "color": 0x2962FF, "footer": {"text": "G7 News Bias"}})
 
 
-def backup_note(headlines, earnings):
+def backup_note(headlines, earnings, when="this morning"):
     """Used only when every AI is down: no lean, but the top headlines and earnings still go out."""
     top = [h for h in headlines if h.get("topic") in ("markets", "economy", "fed", "tech", "politics", "world")][:6] \
         or headlines[:6]
-    lines = ["BIAS: NEUTRAL", "CONFIDENCE: Low", "*No call today: the news read was unavailable this morning. "
-             "Trade the levels and odds.*", "", "**Top headlines**"]
+    lines = ["BIAS: NEUTRAL", "CONFIDENCE: Low", f"*No call {'today' if when == 'this morning' else 'tonight'}: the news "
+             f"read was unavailable {when}. Trade the levels.*", "", "**Top headlines**"]
     lines += [f"• {h['title'][:140]}" for h in top] or ["• Headlines unavailable."]
     if isinstance(earnings, dict):
         bits = [f"{k.replace('_', ' ')}: {', '.join(v[:6])}" for k, v in earnings.items() if v]
@@ -1288,8 +1460,7 @@ def main():
         if not at:
             return
         sleep_until(at)
-        score_today()
-        if os.environ.get("FORCE") != "1":
+        if score_today() and os.environ.get("FORCE") != "1":
             mark_posted(dt.datetime.now(POST_TZ).date(), SCORE_MARKER)
         return
     plan = plan_run()

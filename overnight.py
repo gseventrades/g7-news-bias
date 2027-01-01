@@ -121,12 +121,13 @@ def log(*a):
 
 
 # ── data ────────────────────────────────────────────────────────────────────
-def nq_bars(rng="5d"):
+def nq_bars(rng="5d", interval="5m"):
     d = json.loads(b.get("https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF"
-                         f"?interval=5m&range={rng}&includePrePost=true"))["chart"]["result"][0]
+                         f"?interval={interval}&range={rng}&includePrePost=true"))["chart"]["result"][0]
     q = d["indicators"]["quote"][0]
+    cols = [q.get(k) or [] for k in ("open", "high", "low", "close", "volume")]
     out = []
-    for t, o, h, l, c, v in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+    for t, o, h, l, c, v in zip(d.get("timestamp") or [], *cols):
         if None not in (o, h, l, c):
             out.append((dt.datetime.fromtimestamp(t, b.ET_TZ), o, h, l, c, v or 0))
     return out
@@ -308,7 +309,9 @@ def save(rows):
 def grade_open_rows(rows, bars):
     """Fill in the result of past calls whose 4am ET end has passed."""
     now = dt.datetime.now(b.ET_TZ)
+    recent, older = bars, None
     for r in rows:
+        bars = recent
         if r.get("result") or not r.get("post_ts"):
             continue
         start_t = dt.datetime.fromtimestamp(int(r["post_ts"]), b.ET_TZ)
@@ -316,6 +319,15 @@ def grade_open_rows(rows, bars):
         if now < end_t:
             continue
         at_end = [x for x in bars if end_t - dt.timedelta(minutes=30) <= x[0] < end_t]
+        if not at_end:                                # a night missed earlier: use the longer history
+            if older is None:
+                try:
+                    older = nq_bars("1mo", "30m")
+                except Exception as e:
+                    log("longer history failed", e)
+                    older = []
+            bars = older
+            at_end = [x for x in bars if end_t - dt.timedelta(minutes=30) <= x[0] < end_t]
         at_start = [x for x in bars if start_t - dt.timedelta(minutes=30) <= x[0] <= start_t]
         start = at_start[-1][4] if at_start else (float(r["start"]) if r.get("start") else None)
         if not at_end or not start:
@@ -406,7 +418,7 @@ def build(note, now_pt, sess, calendar, rows, calls=None, numbers_line=""):
     cl = f"🎯 **Tonight's calls** (by 4:00am ET)\n{calls_block(calls)}\n\n" if calls else ""
     return {
         "title": f"NQ After-Hours News Bias: {now_pt:%a %b %-d}",
-        "description": f"{cl}{top}\n\n{body}\n\n**Tonight's events**\n{cal_txt}"[:4000],
+        "description": b.fit(f"{cl}{top}\n\n", b.tidy(body), f"\n\n**Tonight's events**\n{cal_txt}"),
         "color": b.COLORS[bias],
         "footer": {"text": f"G7 After-Hours News Bias · {record(rows)} · not financial advice"},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -478,8 +490,8 @@ def main():
         note = b.hold_low_conviction(b.consensus(payload, deadline))
         note = note.replace("No call today", "No call tonight").replace("Trade the levels and odds.", "Trade the levels.")
     except Exception as e:
-        log("AI failed, no overnight post tonight:", e)
-        return
+        log("AI failed, posting the calls, levels and headlines without a bias:", e)
+        note = b.backup_note(headlines, earnings, "tonight")
     if dt.datetime.now(b.POST_TZ) > deadline:
         log(f"Finished after {LATEST_POST}, not posting.")
         return
